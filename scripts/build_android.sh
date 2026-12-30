@@ -24,7 +24,7 @@ export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C target-feature=+neon"
 echo "Building libtinyasr_ffi.so for Android (arm64-v8a)..."
 cd "${CRATE_DIR}"
 cargo ndk \
-  -p 24 \
+  --platform 24 \
   -t arm64-v8a \
   -o "${OUT_DIR}" \
   build --release --lib
