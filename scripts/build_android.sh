@@ -8,23 +8,26 @@ OUT_DIR="${ROOT_DIR}/packages/tinyasr_flutter/android/src/main/jniLibs"
 
 # Requires:
 #   rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-#   cargo install cargo-ndk
+#   cargo install cargo-ndk --locked
 #   ANDROID_NDK_HOME set to your Android NDK path
 
 if ! command -v cargo-ndk >/dev/null 2>&1; then
-  echo "Error: cargo-ndk not found. Install with: cargo install cargo-ndk" >&2
+  echo "Error: cargo-ndk not found. Install with: cargo install cargo-ndk --locked" >&2
   exit 1
 fi
 
 mkdir -p "${OUT_DIR}"
 
-echo "Building libtinyasr_ffi.so for Android ABIs (arm64-v8a, armeabi-v7a, x86_64)..."
+# Enable NEON for 32-bit ARMv7 (required by tinyasr's ARMv7 NEON inline assembly)
+export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C target-feature=+neon"
+
+echo "Building libtinyasr_ffi.so for Android (arm64-v8a)..."
+cd "${CRATE_DIR}"
 cargo ndk \
+  -p 24 \
   -t arm64-v8a \
-  -t armeabi-v7a \
-  -t x86_64 \
   -o "${OUT_DIR}" \
-  build --manifest-path "${CRATE_DIR}/Cargo.toml" --release
+  build --release --lib
 
 echo "Android libraries built into ${OUT_DIR}:"
 find "${OUT_DIR}" -name "*.so" -exec ls -lh {} +
