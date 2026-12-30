@@ -228,7 +228,7 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
             ),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
-              value: _languageMode,
+              initialValue: _languageMode,
               decoration: const InputDecoration(
                 labelText: 'Ngôn ngữ cuộc họp',
                 border: OutlineInputBorder(),

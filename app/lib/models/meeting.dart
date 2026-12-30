@@ -384,7 +384,7 @@ List<TranscriptTurn> alignWordsToSpeakers(
     if (curSpeaker != null && text.isNotEmpty) {
       turns.add(
         TranscriptTurn(
-          speakerId: curSpeaker!,
+          speakerId: curSpeaker,
           start: curStart,
           end: curEnd,
           text: text,
