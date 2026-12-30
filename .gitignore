@@ -1,0 +1,34 @@
+# Upstream tinyasr source (fetched cleanly via scripts/fetch_tinyasr.sh)
+native/tinyasr/
+
+# Models (downloaded via scripts/download_models.sh)
+models/*.tzf
+models/*.onnx
+models/*.tpar
+models/*.bin
+models/*.gz
+models/*.wav
+models/*.mp3
+
+# Rust build artifacts
+**/target/
+Cargo.lock
+
+# Flutter / Dart
+**/.dart_tool/
+**/.packages
+**/build/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/pubspec.lock
+
+# Native compiled binaries copied into plugin
+packages/tinyasr_flutter/android/src/main/jniLibs/
+packages/tinyasr_flutter/ios/Frameworks/
+packages/tinyasr_flutter/linux/lib/
+
+# IDE & OS
+.DS_Store
+.idea/
+.vscode/
+*.iml

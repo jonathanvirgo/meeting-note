@@ -1,0 +1,30 @@
+group 'com.speechtext.tinyasr_flutter'
+version '0.1.0'
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.5.0'
+    }
+}
+
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'com.speechtext.tinyasr_flutter'
+    compileSdk 35
+
+    defaultConfig {
+        minSdk 24
+    }
+
+    sourceSets {
+        main {
+            // Populated by scripts/build_android.sh
+            jniLibs.srcDirs = ['src/main/jniLibs']
+        }
+    }
+}
