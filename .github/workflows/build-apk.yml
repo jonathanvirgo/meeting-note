@@ -94,21 +94,21 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p /tmp/android_custom/xml
+          mkdir -p /tmp/android_custom/res
           cp app/android/app/src/main/AndroidManifest.xml /tmp/android_custom/
           cp app/android/app/src/main/kotlin/com/speechtext/app/MainActivity.kt /tmp/android_custom/
           cp app/android/app/src/main/kotlin/com/speechtext/app/MeetingRecordingService.kt /tmp/android_custom/
-          cp app/android/app/src/main/res/xml/update_file_paths.xml /tmp/android_custom/xml/
+          cp -r app/android/app/src/main/res/* /tmp/android_custom/res/
 
           cd app
           if [[ ! -f android/gradlew ]]; then
             flutter create --platforms=android --org com.speechtext --project-name speech_text_meeting .
           fi
-          mkdir -p android/app/src/main/kotlin/com/speechtext/app android/app/src/main/res/xml
+          mkdir -p android/app/src/main/kotlin/com/speechtext/app android/app/src/main/res
           cp /tmp/android_custom/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           cp /tmp/android_custom/MainActivity.kt android/app/src/main/kotlin/com/speechtext/app/MainActivity.kt
           cp /tmp/android_custom/MeetingRecordingService.kt android/app/src/main/kotlin/com/speechtext/app/MeetingRecordingService.kt
-          cp /tmp/android_custom/xml/update_file_paths.xml android/app/src/main/res/xml/update_file_paths.xml
+          cp -r /tmp/android_custom/res/* android/app/src/main/res/
           rm -rf android/app/src/main/kotlin/com/speechtext/speech_text_meeting || true
 
           if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
@@ -219,23 +219,23 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p /tmp/android_custom/xml
+          mkdir -p /tmp/android_custom/res
           cp app/android/app/src/main/AndroidManifest.xml /tmp/android_custom/
           cp app/android/app/src/main/kotlin/com/speechtext/app/MainActivity.kt /tmp/android_custom/
           cp app/android/app/src/main/kotlin/com/speechtext/app/MeetingRecordingService.kt /tmp/android_custom/
-          cp app/android/app/src/main/res/xml/update_file_paths.xml /tmp/android_custom/xml/
+          cp -r app/android/app/src/main/res/* /tmp/android_custom/res/
 
           cd app
           if [[ ! -f android/gradlew ]]; then
             flutter create --platforms=android --org com.speechtext --project-name speech_text_meeting .
           fi
 
-          # Restore our custom ForegroundService, FileProvider, Updater bridge, and Manifest
-          mkdir -p android/app/src/main/kotlin/com/speechtext/app android/app/src/main/res/xml
+          # Restore our custom ForegroundService, FileProvider, Updater bridge, custom icons, and Manifest
+          mkdir -p android/app/src/main/kotlin/com/speechtext/app android/app/src/main/res
           cp /tmp/android_custom/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           cp /tmp/android_custom/MainActivity.kt android/app/src/main/kotlin/com/speechtext/app/MainActivity.kt
           cp /tmp/android_custom/MeetingRecordingService.kt android/app/src/main/kotlin/com/speechtext/app/MeetingRecordingService.kt
-          cp /tmp/android_custom/xml/update_file_paths.xml android/app/src/main/res/xml/update_file_paths.xml
+          cp -r /tmp/android_custom/res/* android/app/src/main/res/
           rm -rf android/app/src/main/kotlin/com/speechtext/speech_text_meeting || true
 
           if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
