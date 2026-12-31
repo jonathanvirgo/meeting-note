@@ -29,6 +29,7 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
   String? _meetingId;
   String? _audioDir;
   String _languageMode = 'vi';
+  String _micProfile = 'meeting_room';
   bool _isRecording = false;
   bool _isPaused = false;
   bool _isStopping = false;
@@ -103,7 +104,7 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
         _isRecording = true;
         _isPaused = false;
       });
-      await recorder.start(dir);
+      await recorder.start(dir, micProfile: _micProfile);
 
       // Watchdog: verify after 2s that native AudioRecord is actually receiving bytes
       _watchdogTimer?.cancel();
@@ -392,6 +393,33 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
               onChanged: (v) {
                 if (v != null) setState(() => _languageMode = v);
               },
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String>(
+              initialValue: _micProfile,
+              decoration: const InputDecoration(
+                labelText: 'Độ nhạy Micro (phòng họp)',
+                border: OutlineInputBorder(),
+              ),
+              items: const [
+                DropdownMenuItem(
+                  value: 'meeting_room',
+                  child: Text('Phòng họp rộng — bắt giọng xa (Khuyên dùng)'),
+                ),
+                DropdownMenuItem(
+                  value: 'near_mic',
+                  child: Text('Gần micro (1–2 người nói gần máy)'),
+                ),
+                DropdownMenuItem(
+                  value: 'raw',
+                  child: Text('Thu âm thô (Unprocessed — ít lọc hãng)'),
+                ),
+              ],
+              onChanged: _isRecording
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _micProfile = v);
+                    },
             ),
             const SizedBox(height: 12),
             TextField(

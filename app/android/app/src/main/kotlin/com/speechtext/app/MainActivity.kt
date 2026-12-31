@@ -54,6 +54,7 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "start" -> {
                         val outputDir = call.argument<String>("outputDir")
+                        val micProfile = call.argument<String>("micProfile") ?: "meeting_room"
                         if (outputDir.isNullOrEmpty()) {
                             result.error("INVALID_ARG", "outputDir is required", null)
                             return@setMethodCallHandler
@@ -74,6 +75,7 @@ class MainActivity : FlutterActivity() {
                             val intent = Intent(this, MeetingRecordingService::class.java).apply {
                                 action = MeetingRecordingService.ACTION_START
                                 putExtra(MeetingRecordingService.EXTRA_OUTPUT_DIR, outputDir)
+                                putExtra(MeetingRecordingService.EXTRA_MIC_PROFILE, micProfile)
                             }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 startForegroundService(intent)

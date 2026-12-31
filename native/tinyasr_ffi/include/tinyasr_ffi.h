@@ -39,6 +39,7 @@ void ta_file_set_context(
     const char *caption,
     float score
 );
+void ta_file_set_enhance(FfiFileJob *job, int32_t enabled);
 void ta_file_push_f32(FfiFileJob *job, const float *pcm, size_t n_samples);
 void ta_file_push_pcm16(FfiFileJob *job, const int16_t *pcm, size_t n_samples);
 int32_t ta_file_push_wav_file(

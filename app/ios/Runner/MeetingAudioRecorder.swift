@@ -48,10 +48,10 @@ final class MeetingAudioRecorder {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let session = AVAudioSession.sharedInstance()
-        // `.default` mode preserves room/table voices better than `.voiceChat`.
+        // `.measurement` disables aggressive near-field voice gating so distant table voices stay clear.
         try session.setCategory(
             .playAndRecord,
-            mode: .default,
+            mode: .measurement,
             options: [.allowBluetooth, .defaultToSpeaker]
         )
         try session.setActive(true)

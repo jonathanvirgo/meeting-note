@@ -74,8 +74,14 @@ class BackgroundRecorderService {
     return null;
   }
 
-  Future<void> start(String outputDir) async {
-    await _methodChannel.invokeMethod('start', {'outputDir': outputDir});
+  Future<void> start(
+    String outputDir, {
+    String micProfile = 'meeting_room',
+  }) async {
+    await _methodChannel.invokeMethod('start', {
+      'outputDir': outputDir,
+      'micProfile': micProfile,
+    });
   }
 
   Future<void> pause() async {

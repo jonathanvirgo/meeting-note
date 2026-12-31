@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -43,6 +44,7 @@ class MeetingRecordingService : Service() {
         const val ACTION_RESUME = "com.speechtext.app.ACTION_RESUME"
         const val ACTION_STOP = "com.speechtext.app.ACTION_STOP"
         const val EXTRA_OUTPUT_DIR = "output_dir"
+        const val EXTRA_MIC_PROFILE = "mic_profile"
 
         private const val CHANNEL_ID = "meeting_recording_channel"
         private const val NOTIFICATION_ID = 4101
@@ -129,6 +131,7 @@ class MeetingRecordingService : Service() {
     private var workerThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var outputDir: File? = null
+    private var micProfile: String = "meeting_room"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -140,6 +143,7 @@ class MeetingRecordingService : Service() {
                     failAndStop("Thiếu thư mục lưu file ghi âm (outputDir).")
                     return START_NOT_STICKY
                 }
+                micProfile = intent.getStringExtra(EXTRA_MIC_PROFILE) ?: "meeting_room"
                 startCapture(File(dirPath))
             }
             ACTION_PAUSE -> {
@@ -226,11 +230,32 @@ class MeetingRecordingService : Service() {
 
     private fun createAudioRecord(): Pair<AudioRecord, Int>? {
         val candidateRates = intArrayOf(16000, 48000, 44100)
-        val candidateSources = intArrayOf(
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.DEFAULT,
+        val unprocessed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            MediaRecorder.AudioSource.UNPROCESSED
+        } else {
             MediaRecorder.AudioSource.VOICE_RECOGNITION
-        )
+        }
+        // Far-field conference room prefers CAMCORDER (wide room mic on Xiaomi/Samsung/Pixel)
+        // then UNPROCESSED / VOICE_RECOGNITION to avoid OEM near-field noise gating.
+        val candidateSources = when (micProfile) {
+            "raw" -> intArrayOf(
+                unprocessed,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC
+            )
+            "near_mic" -> intArrayOf(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.DEFAULT
+            )
+            else -> intArrayOf(
+                MediaRecorder.AudioSource.CAMCORDER,
+                unprocessed,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.DEFAULT
+            )
+        }
 
         for (rate in candidateRates) {
             val minBuf = AudioRecord.getMinBufferSize(
@@ -251,7 +276,7 @@ class MeetingRecordingService : Service() {
                         bufSize
                     )
                     if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                        Log.i(TAG, "AudioRecord initialized: source=$source rate=$rate buf=$bufSize")
+                        Log.i(TAG, "AudioRecord initialized: profile=$micProfile source=$source rate=$rate buf=$bufSize")
                         return rec to rate
                     }
                     rec.release()
@@ -271,7 +296,20 @@ class MeetingRecordingService : Service() {
         }
 
         val (recorder, captureRate) = pair
+        var agc: AutomaticGainControl? = null
+        if (micProfile != "raw" && AutomaticGainControl.isAvailable()) {
+            try {
+                agc = AutomaticGainControl.create(recorder.audioSessionId)?.apply {
+                    enabled = true
+                }
+                Log.i(TAG, "Hardware AutomaticGainControl enabled=${agc?.enabled}")
+            } catch (e: Exception) {
+                Log.w(TAG, "Hardware AGC unavailable: ${e.message}")
+            }
+        }
+
         val shortBuf = ShortArray(2048)
+        var softGain = 1.0
         var chunkIndex = 0
         var chunkBytes = 0L
         var totalBytes = 0L
@@ -343,6 +381,34 @@ class MeetingRecordingService : Service() {
                     downsampleTo16k(shortBuf, readSamples, captureRate)
                 }
 
+                // Gentle far-field conference gain boost when in meeting_room mode so
+                // saved WAV chunks are clear for tinyasr, sherpa-onnx diarization & Gemini Audio.
+                if (micProfile == "meeting_room") {
+                    val blockRms = computeRms(outSamples)
+                    var blockPeak = 0.0
+                    for (s in outSamples) {
+                        val a = kotlin.math.abs(s.toDouble()) / 32768.0
+                        if (a > blockPeak) blockPeak = a
+                    }
+                    val targetGain = if (blockRms < 0.0005 || blockPeak < 0.0015) {
+                        1.0
+                    } else {
+                        minOf(
+                            (0.11 / blockRms).coerceIn(1.0, 10.0), // up to +20 dB at capture
+                            (0.88 / blockPeak).coerceIn(0.5, 10.0)
+                        )
+                    }
+                    val alpha = if (targetGain < softGain) 0.5 else 0.15
+                    softGain += alpha * (targetGain - softGain)
+                    if (softGain > 1.05 || softGain < 0.95) {
+                        for (i in outSamples.indices) {
+                            val v = (outSamples[i] * softGain).toInt()
+                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            outSamples[i] = v.toShort()
+                        }
+                    }
+                }
+
                 val pcmBytes = shortsToLittleEndianBytes(outSamples)
                 raf?.write(pcmBytes)
                 chunkBytes += pcmBytes.size
@@ -371,6 +437,10 @@ class MeetingRecordingService : Service() {
                 if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     recorder.stop()
                 }
+            } catch (_: Exception) {
+            }
+            try {
+                agc?.release()
             } catch (_: Exception) {
             }
             recorder.release()

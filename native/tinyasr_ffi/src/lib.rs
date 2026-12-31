@@ -12,6 +12,9 @@ use std::slice;
 
 use tinyasr::{Models, Transcription, Word};
 
+mod dsp;
+use dsp::ConferenceAudioEnhancer;
+
 pub struct FfiModels {
     inner: Box<Models>,
 }
@@ -20,6 +23,8 @@ pub struct FfiFileJob {
     // Holds the transcription tied to the lifetime of FfiModels.
     // Caller must free FfiFileJob before freeing FfiModels.
     inner: Transcription<'static>,
+    enhancer: ConferenceAudioEnhancer,
+    enhance_enabled: bool,
     out_buf: Vec<u8>,
 }
 
@@ -175,12 +180,23 @@ pub unsafe extern "C" fn ta_file_new(
     match Transcription::new(models_ref, lang_str, beam_val) {
         Ok(job) => Box::into_raw(Box::new(FfiFileJob {
             inner: job,
+            enhancer: ConferenceAudioEnhancer::new_16k(),
+            enhance_enabled: true,
             out_buf: Vec::new(),
         })),
         Err(e) => {
             unsafe { write_err(&e, err, err_len) };
             ptr::null_mut()
         }
+    }
+}
+
+/// Enable (non-zero, default) or disable (0) far-field conference audio enhancement
+/// (100 Hz high-pass filter + adaptive AGC up to +28 dB + soft limiter).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ta_file_set_enhance(job: *mut FfiFileJob, enabled: i32) {
+    if !job.is_null() {
+        unsafe { (*job).enhance_enabled = enabled != 0 };
     }
 }
 
@@ -230,7 +246,18 @@ pub unsafe extern "C" fn ta_file_push_f32(
         return;
     }
     let samples = unsafe { slice::from_raw_parts(pcm, n_samples) };
-    unsafe { (*job).inner.push(samples) };
+    let j = unsafe { &mut *job };
+    if j.enhance_enabled {
+        let mut buf = Vec::with_capacity(16_000.min(n_samples));
+        for chunk in samples.chunks(16_000) {
+            buf.clear();
+            buf.extend_from_slice(chunk);
+            j.enhancer.process_in_place(&mut buf);
+            j.inner.push(&buf);
+        }
+    } else {
+        j.inner.push(samples);
+    }
 }
 
 /// Push 16 kHz mono signed 16-bit PCM samples (native mobile AudioRecord / AVAudioEngine format).
@@ -250,6 +277,9 @@ pub unsafe extern "C" fn ta_file_push_pcm16(
     for chunk in raw.chunks(16_000) {
         fbuf.clear();
         fbuf.extend(chunk.iter().map(|&s| (s as f32) / 32768.0));
+        if j.enhance_enabled {
+            j.enhancer.process_in_place(&mut fbuf);
+        }
         j.inner.push(&fbuf);
     }
 }
@@ -384,6 +414,9 @@ pub unsafe extern "C" fn ta_file_push_wav_file(
                 ((l + r) * 0.5) / 32768.0
             };
             float_buf.push(sample);
+        }
+        if j.enhance_enabled {
+            j.enhancer.process_in_place(&mut float_buf);
         }
         j.inner.push(&float_buf);
     }
