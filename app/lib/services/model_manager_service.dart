@@ -67,6 +67,8 @@ class ModelManagerService {
       'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2';
   static const _embeddingUrl =
       'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx';
+  static const _gtcrnUrl =
+      'https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx';
 
   // Minimum valid extracted file sizes (bytes) to reject 0-byte or truncated files
   static const int minAsrBytes = 10 * 1024 * 1024; // >= 10 MB
@@ -75,6 +77,7 @@ class ModelManagerService {
   static const int minLidBytes = 1 * 1024 * 1024; // >= 1 MB
   static const int minSegBytes = 1 * 1024 * 1024; // >= 1 MB (pyannote model.onnx ~5.9 MB)
   static const int minEmbBytes = 30 * 1024 * 1024; // >= 30 MB (3dspeaker ~39.6 MB)
+  static const int minGtcrnBytes = 200 * 1024; // >= 200 KB (gtcrn_simple.onnx ~535 KB)
 
   /// Prevents concurrent download streams from racing on the same target files.
   static final Set<String> _activeLocks = <String>{};
@@ -208,6 +211,36 @@ class ModelManagerService {
     final paths = await getDiarizationPaths();
     return isValidFile(paths.segmentationPath, minSegBytes) &&
         isValidFile(paths.embeddingPath, minEmbBytes);
+  }
+
+  Future<String> getDenoiserPath() async {
+    final dir = await _modelsDir();
+    return p.join(dir.path, 'gtcrn_simple.onnx');
+  }
+
+  Future<bool> isDenoiserReady() async {
+    return isValidFile(await getDenoiserPath(), minGtcrnBytes);
+  }
+
+  /// Downloads the ~535 KB GTCRN neural speech denoiser ONNX model if not yet installed.
+  Future<String?> ensureDenoiserDownloaded() async {
+    final outPath = await getDenoiserPath();
+    if (isValidFile(outPath, minGtcrnBytes)) return outPath;
+    if (!_activeLocks.add('gtcrn')) return null;
+
+    final client = http.Client();
+    final tempPath = _uniqueTempPath(outPath);
+    try {
+      await for (final _ in _downloadFile(client, _gtcrnUrl, tempPath)) {}
+      await _safeReplaceFile(tempPath, outPath, minBytes: minGtcrnBytes);
+      return outPath;
+    } catch (_) {
+      return null;
+    } finally {
+      await _deleteIfExists(tempPath);
+      client.close();
+      _activeLocks.remove('gtcrn');
+    }
   }
 
   /// Returns total size in bytes of installed diarization models (0 if incomplete).

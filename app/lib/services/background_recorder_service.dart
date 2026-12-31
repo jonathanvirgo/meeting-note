@@ -101,4 +101,15 @@ class BackgroundRecorderService {
     final raw = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('status');
     return RecorderEvent.fromMap(raw ?? const {});
   }
+
+  Future<bool> playAudioFiles(List<String> paths) async {
+    if (!Platform.isAndroid) return false;
+    final ok = await _methodChannel.invokeMethod<bool>('playAudio', {'paths': paths});
+    return ok ?? false;
+  }
+
+  Future<void> stopAudioPlayback() async {
+    if (!Platform.isAndroid) return;
+    await _methodChannel.invokeMethod('stopAudio');
+  }
 }

@@ -3,6 +3,7 @@ package com.speechtext.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -21,6 +22,52 @@ class MainActivity : FlutterActivity() {
     private val recorderEventChannel = "com.speechtext.app/recorder_events"
     private val updaterMethodChannel = "com.speechtext.app/updater"
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var mediaPlayer: MediaPlayer? = null
+    private var playQueue: List<String> = emptyList()
+    private var playIndex: Int = 0
+
+    private fun stopPlaybackInternal() {
+        try {
+            mediaPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            mediaPlayer?.release()
+        } catch (_: Exception) {
+        }
+        mediaPlayer = null
+        playQueue = emptyList()
+        playIndex = 0
+    }
+
+    private fun playNextInQueue() {
+        if (playIndex >= playQueue.size) {
+            stopPlaybackInternal()
+            return
+        }
+        val path = playQueue[playIndex++]
+        try {
+            mediaPlayer?.release()
+            val mp = MediaPlayer().apply {
+                setDataSource(path)
+                setOnCompletionListener { playNextInQueue() }
+                setOnErrorListener { _, _, _ ->
+                    stopPlaybackInternal()
+                    true
+                }
+                prepare()
+                start()
+            }
+            mediaPlayer = mp
+        } catch (_: Exception) {
+            playNextInQueue()
+        }
+    }
+
+    override fun onDestroy() {
+        stopPlaybackInternal()
+        super.onDestroy()
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -112,6 +159,22 @@ class MainActivity : FlutterActivity() {
                     }
                     "status" -> {
                         result.success(MeetingRecordingService.currentStatusPayload("status"))
+                    }
+                    "playAudio" -> {
+                        val paths = call.argument<List<String>>("paths") ?: emptyList()
+                        stopPlaybackInternal()
+                        if (paths.isEmpty()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        playQueue = paths.filter { File(it).exists() }
+                        playIndex = 0
+                        playNextInQueue()
+                        result.success(playQueue.isNotEmpty())
+                    }
+                    "stopAudio" -> {
+                        stopPlaybackInternal()
+                        result.success(true)
                     }
                     else -> result.notImplemented()
                 }

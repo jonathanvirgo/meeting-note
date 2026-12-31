@@ -72,6 +72,15 @@ typedef _TaFileSetContextDart = void Function(
   double score,
 );
 
+typedef _TaFileSetEnhanceNative = ffi.Void Function(
+  ffi.Pointer<FfiFileJob> job,
+  ffi.Int32 mode,
+);
+typedef _TaFileSetEnhanceDart = void Function(
+  ffi.Pointer<FfiFileJob> job,
+  int mode,
+);
+
 typedef _TaFilePushF32Native = ffi.Void Function(
   ffi.Pointer<FfiFileJob> job,
   ffi.Pointer<ffi.Float> pcm,
@@ -189,6 +198,10 @@ class TinyAsrBindings {
             lib.lookupFunction<_TaFileSetContextNative, _TaFileSetContextDart>(
           'ta_file_set_context',
         ),
+        fileSetEnhance =
+            lib.lookupFunction<_TaFileSetEnhanceNative, _TaFileSetEnhanceDart>(
+          'ta_file_set_enhance',
+        ),
         filePushF32 =
             lib.lookupFunction<_TaFilePushF32Native, _TaFilePushF32Dart>(
           'ta_file_push_f32',
@@ -253,6 +266,7 @@ class TinyAsrBindings {
   final _TaStringFreeDart stringFree;
   final _TaFileNewDart fileNew;
   final _TaFileSetContextDart fileSetContext;
+  final _TaFileSetEnhanceDart fileSetEnhance;
   final _TaFilePushF32Dart filePushF32;
   final _TaFilePushPcm16Dart filePushPcm16;
   final _TaFilePushWavFileDart filePushWavFile;

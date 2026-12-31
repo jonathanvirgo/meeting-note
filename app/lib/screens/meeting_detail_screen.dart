@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/meeting.dart';
 import '../providers/meeting_providers.dart';
 import '../services/model_manager_service.dart';
+import '../services/speech_denoiser_service.dart';
 import 'settings_screen.dart';
 
 class MeetingDetailScreen extends ConsumerStatefulWidget {
@@ -360,6 +361,49 @@ class _TranscriptMessageTabState extends ConsumerState<_TranscriptMessageTab> {
 
   bool _downloadingDiar = false;
   ModelDownloadProgress? _downloadProgress;
+  bool _isPlaying = false;
+  AudioLevelStats? _audioStats;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAudioStats();
+  }
+
+  @override
+  void dispose() {
+    if (_isPlaying) {
+      ref.read(recorderServiceProvider).stopAudioPlayback();
+    }
+    super.dispose();
+  }
+
+  Future<void> _loadAudioStats() async {
+    if (widget.meeting.chunkPaths.isEmpty) return;
+    try {
+      final stats =
+          await SpeechDenoiserService.measureStats(widget.meeting.chunkPaths);
+      if (mounted) setState(() => _audioStats = stats);
+    } catch (_) {}
+  }
+
+  Future<void> _togglePlayback() async {
+    final svc = ref.read(recorderServiceProvider);
+    if (_isPlaying) {
+      await svc.stopAudioPlayback();
+      if (mounted) setState(() => _isPlaying = false);
+      return;
+    }
+    final ok = await svc.playAudioFiles(widget.meeting.chunkPaths);
+    if (mounted) {
+      setState(() => _isPlaying = ok);
+      if (!ok) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Không phát được file ghi âm trên thiết bị này.')),
+        );
+      }
+    }
+  }
 
   int _speakerIndex(String speakerId) {
     final m = RegExp(r'(\d+)$').firstMatch(speakerId);
@@ -551,21 +595,66 @@ class _TranscriptMessageTabState extends ConsumerState<_TranscriptMessageTab> {
 
     if (m.transcriptText.isEmpty && m.words.isEmpty) {
       return Center(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text('Đã lưu ${m.chunkPaths.length} đoạn ghi âm WAV 16 kHz.'),
-              const SizedBox(height: 12),
+              const Icon(Icons.hearing_outlined, size: 48),
+              const SizedBox(height: 10),
+              Text(
+                'Đã lưu ${m.chunkPaths.length} đoạn ghi âm WAV 16 kHz.',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              if (_audioStats != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Âm lượng thu được: ${_audioStats!.qualityHint}',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              if (m.chunkPaths.isNotEmpty)
+                OutlinedButton.icon(
+                  onPressed: _togglePlayback,
+                  icon: Icon(_isPlaying ? Icons.stop : Icons.play_arrow),
+                  label: Text(
+                    _isPlaying ? 'Dừng nghe lại' : 'Nghe lại file ghi âm gốc',
+                  ),
+                ),
+              const SizedBox(height: 10),
               FilledButton.icon(
-                onPressed: m.chunkPaths.isEmpty
+                onPressed: m.chunkPaths.isEmpty ||
+                        m.status == MeetingStatus.transcribing
                     ? null
                     : () => ref
                         .read(meetingsProvider.notifier)
-                        .transcribeAndSummarize(m, autoSummarize: false),
-                icon: const Icon(Icons.transcribe),
-                label: const Text('Tách chữ bằng tinyasr'),
+                        .transcribeAndSummarize(
+                          m,
+                          autoSummarize: false,
+                          ultraBoost: true,
+                        ),
+                icon: const Icon(Icons.graphic_eq),
+                label: const Text('Khử ồn AI (GTCRN) & tách lại (+34 dB)'),
+              ),
+              const SizedBox(height: 10),
+              FilledButton.tonalIcon(
+                onPressed: m.chunkPaths.isEmpty ||
+                        m.status == MeetingStatus.transcribing
+                    ? null
+                    : () => ref
+                        .read(meetingsProvider.notifier)
+                        .transcribeAndSummarize(
+                          m,
+                          autoSummarize: false,
+                          overrideLanguageMode: 'gemini_audio',
+                        ),
+                icon: const Icon(Icons.cloud_outlined),
+                label: const Text('Tách bằng Gemini Audio (nghe giọng xa rất tốt)'),
               ),
             ],
           ),
@@ -607,6 +696,16 @@ class _TranscriptMessageTabState extends ConsumerState<_TranscriptMessageTab> {
                       ),
                     ),
                   ),
+                  if (m.chunkPaths.isNotEmpty)
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: _isPlaying ? 'Dừng nghe' : 'Nghe lại ghi âm',
+                      icon: Icon(
+                        _isPlaying ? Icons.stop_circle_outlined : Icons.play_circle_outline,
+                        size: 20,
+                      ),
+                      onPressed: _togglePlayback,
+                    ),
                   if (!m.hasVoiceDiarization && m.chunkPaths.isNotEmpty)
                     TextButton.icon(
                       style: TextButton.styleFrom(

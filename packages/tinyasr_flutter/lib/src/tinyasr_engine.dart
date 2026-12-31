@@ -129,6 +129,7 @@ class TinyAsrEngine {
     List<String> wavPaths, {
     String language = 'vi',
     int beam = 0,
+    int enhanceMode = 1,
     TinyAsrContext? context,
     void Function(double progress, List<TinyAsrWord> newWords)? onProgress,
   }) {
@@ -145,6 +146,7 @@ class TinyAsrEngine {
       }
 
       try {
+        _bindings.fileSetEnhance(job, enhanceMode);
         if (context != null) {
           final titlePtr = context.title != null
               ? context.title!.toNativeUtf8(allocator: arena)

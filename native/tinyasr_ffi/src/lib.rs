@@ -191,12 +191,18 @@ pub unsafe extern "C" fn ta_file_new(
     }
 }
 
-/// Enable (non-zero, default) or disable (0) far-field conference audio enhancement
-/// (100 Hz high-pass filter + adaptive AGC up to +28 dB + soft limiter).
+/// Set far-field conference audio enhancement mode:
+/// - `0`: disabled
+/// - `1` (default): balanced conference boost (85 Hz HPF + up to +26.8 dB lookahead RMS norm)
+/// - `2`: ultra far-field boost (85 Hz HPF + up to +34 dB lookahead RMS norm)
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ta_file_set_enhance(job: *mut FfiFileJob, enabled: i32) {
+pub unsafe extern "C" fn ta_file_set_enhance(job: *mut FfiFileJob, mode: i32) {
     if !job.is_null() {
-        unsafe { (*job).enhance_enabled = enabled != 0 };
+        let j = unsafe { &mut *job };
+        j.enhance_enabled = mode != 0;
+        if mode > 0 {
+            j.enhancer.set_mode(mode);
+        }
     }
 }
 

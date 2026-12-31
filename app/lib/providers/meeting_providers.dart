@@ -13,11 +13,13 @@ import '../services/database_service.dart';
 import '../services/diarization_service.dart';
 import '../services/llm_summarizer_service.dart';
 import '../services/model_manager_service.dart';
+import '../services/speech_denoiser_service.dart';
 
 final databaseServiceProvider = Provider((ref) => DatabaseService());
 final recorderServiceProvider = Provider((ref) => BackgroundRecorderService());
 final modelManagerProvider = Provider((ref) => ModelManagerService());
 final diarizationServiceProvider = Provider((ref) => DiarizationService());
+final speechDenoiserProvider = Provider((ref) => SpeechDenoiserService());
 final llmServiceProvider = Provider((ref) => LlmSummarizerService());
 final appUpdateServiceProvider = Provider((ref) => AppUpdateService());
 
@@ -102,9 +104,12 @@ class MeetingsNotifier extends AsyncNotifier<List<Meeting>> {
   /// Full meeting pipeline supporting 3 modes via `meeting.languageMode`:
   /// By default `autoSummarize = false` so the user inspects the local transcript first
   /// and taps "Tóm tắt bằng AI" when ready.
+  /// Automatically applies GTCRN neural speech denoising (~535 KB) before `tinyasr` and
+  /// retries with Ultra Far-Field Boost (+34 dB) if pass 1 finds 0 words.
   Future<void> transcribeAndSummarize(
     Meeting meeting, {
     bool autoSummarize = false,
+    bool ultraBoost = false,
     String? overrideLanguageMode,
   }) async {
     var current = overrideLanguageMode != null
@@ -146,6 +151,32 @@ class MeetingsNotifier extends AsyncNotifier<List<Meeting>> {
 
     TinyAsrWorker? worker;
     try {
+      // Step 1: Run neural speech denoiser (GTCRN ~535 KB) if available to strip
+      // AC/fan/room noise so Silero VAD + tinyasr hear distant voices clearly.
+      var wavsForAsr = current.chunkPaths;
+      AudioLevelStats? audioStats;
+      try {
+        final gtcrnPath = await modelMgr.ensureDenoiserDownloaded();
+        if (gtcrnPath != null && current.chunkPaths.isNotEmpty) {
+          _jobProgress[current.id] = 0.08;
+          ref.invalidateSelf();
+          final denoiseDir = current.audioDir.isNotEmpty
+              ? p.join(current.audioDir, 'denoised')
+              : p.join(p.dirname(current.chunkPaths.first), 'denoised');
+          final denoised = await ref.read(speechDenoiserProvider).denoiseWavFiles(
+                wavPaths: current.chunkPaths,
+                gtcrnModelPath: gtcrnPath,
+                outputDir: denoiseDir,
+                numThreads: Platform.numberOfProcessors.clamp(2, 4),
+              );
+          wavsForAsr = denoised.denoisedWavPaths;
+          audioStats = denoised.rawStats;
+        }
+      } catch (_) {
+        // Non-fatal: continue with raw WAVs + Rust DSP enhancer
+      }
+      audioStats ??= await SpeechDenoiserService.measureStats(current.chunkPaths);
+
       final paths = await modelMgr.getPaths(languageCode: mode);
       worker = await TinyAsrWorker.spawn(
         asrModelPath: paths.asrPath,
@@ -154,23 +185,38 @@ class MeetingsNotifier extends AsyncNotifier<List<Meeting>> {
         threads: Platform.numberOfProcessors.clamp(2, 4),
       );
 
-      final allWords = <TinyAsrWord>[];
       final ctx = TinyAsrContext(
         title: current.title,
         description: current.participants,
         caption: current.contextNotes,
       );
 
-      await for (final ev in worker.transcribeWavFiles(
-        current.chunkPaths,
-        language: mode,
-        context: ctx,
-      )) {
-        _jobProgress[current.id] = ev.progress;
-        if (ev.newWords.isNotEmpty) {
-          allWords.addAll(ev.newWords);
+      Future<List<TinyAsrWord>> runPass(List<String> files, int enhanceMode) async {
+        final out = <TinyAsrWord>[];
+        await for (final ev in worker!.transcribeWavFiles(
+          files,
+          language: mode,
+          enhanceMode: enhanceMode,
+          context: ctx,
+        )) {
+          _jobProgress[current.id] = 0.15 + ev.progress * 0.85;
+          if (ev.newWords.isNotEmpty) {
+            out.addAll(ev.newWords);
+          }
+          ref.invalidateSelf();
         }
-        ref.invalidateSelf();
+        return out;
+      }
+
+      var allWords = await runPass(wavsForAsr, ultraBoost ? 2 : 1);
+
+      // Automatic fallback pass: if 0 words detected on non-empty audio, retry with
+      // Ultra Far-Field Boost (+34 dB, lower silence gate) on denoised and raw audio.
+      if (allWords.isEmpty && !ultraBoost) {
+        allWords = await runPass(wavsForAsr, 2);
+      }
+      if (allWords.isEmpty && wavsForAsr != current.chunkPaths) {
+        allWords = await runPass(current.chunkPaths, 2);
       }
 
       final transcriptText = TinyAsrEngine.formatWords(allWords);
@@ -186,14 +232,20 @@ class MeetingsNotifier extends AsyncNotifier<List<Meeting>> {
           .toList();
 
       _jobProgress.remove(current.id);
+      final emptyHint = transcriptText.isEmpty
+          ? 'Không nhận diện được lời nói offline (${audioStats.qualityHint}). Hãy bấm "Nghe lại ghi âm" để kiểm tra, hoặc thử "Tách chữ bằng Gemini Audio (Online)" nếu người nói ở xa/phòng vang.'
+          : null;
       current = current.copyWith(
         transcriptText: transcriptText,
         words: words,
         status: MeetingStatus.transcribed,
+        errorMessage: emptyHint,
       );
       await saveMeeting(current);
 
-      if (await modelMgr.isDiarizationReady() && current.chunkPaths.isNotEmpty) {
+      if (await modelMgr.isDiarizationReady() &&
+          current.chunkPaths.isNotEmpty &&
+          words.isNotEmpty) {
         current = await diarizeOnly(current, autoSummarizeAfter: false);
       }
 

@@ -151,6 +151,7 @@ class TinyAsrWorker {
     List<String> wavPaths, {
     String language = 'vi',
     int beam = 0,
+    int enhanceMode = 1,
     TinyAsrContext? context,
   }) {
     if (_closed) {
@@ -197,6 +198,7 @@ class TinyAsrWorker {
       'wavPaths': wavPaths,
       'language': language,
       'beam': beam,
+      'enhanceMode': enhanceMode,
       if (context != null)
         'context': {
           'title': context.title,
@@ -266,6 +268,7 @@ void _workerEntry(_InitConfig cfg) {
       final wavPaths = (message['wavPaths'] as List<dynamic>).cast<String>();
       final language = message['language'] as String? ?? 'vi';
       final beam = message['beam'] as int? ?? 0;
+      final enhanceMode = message['enhanceMode'] as int? ?? 1;
       final ctxMap = message['context'] as Map<String, dynamic>?;
       final context = ctxMap == null
           ? null
@@ -280,6 +283,7 @@ void _workerEntry(_InitConfig cfg) {
           wavPaths,
           language: language,
           beam: beam,
+          enhanceMode: enhanceMode,
           context: context,
           onProgress: (progress, words) {
             replyPort.send({
