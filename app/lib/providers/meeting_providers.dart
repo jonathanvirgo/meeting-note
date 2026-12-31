@@ -87,13 +87,24 @@ class MeetingsNotifier extends AsyncNotifier<List<Meeting>> {
     await saveMeeting(meeting.copyWith(speakerNames: nextNames));
   }
 
+  /// Reassign a single message bubble to a different speaker (works for both
+  /// local pause-segmented bubbles and sherpa-onnx diarized turns).
+  Future<void> reassignTurnSpeaker(
+    Meeting meeting,
+    int turnIndex,
+    String speakerId,
+  ) async {
+    final nextOverrides = Map<int, String>.from(meeting.turnSpeakerOverrides);
+    nextOverrides[turnIndex] = speakerId;
+    await saveMeeting(meeting.copyWith(turnSpeakerOverrides: nextOverrides));
+  }
+
   /// Full meeting pipeline supporting 3 modes via `meeting.languageMode`:
-  /// - `'gemini_audio'`: Online Gemini Multimodal audio transcription (best for heavy mid-sentence code-switching)
-  /// - `'auto'`: Offline bilingual/multilingual (Speaker Diarization -> `tinylid` per turn -> matching `tinyasr` model)
-  /// - `'vi' | 'en' | 'zh' | 'ja' | 'ko' | 'fr' | 'de'`: Offline single-language `tinyasr` + optional diarization
+  /// By default `autoSummarize = false` so the user inspects the local transcript first
+  /// and taps "Tóm tắt bằng AI" when ready.
   Future<void> transcribeAndSummarize(
     Meeting meeting, {
-    bool autoSummarize = true,
+    bool autoSummarize = false,
     String? overrideLanguageMode,
   }) async {
     var current = overrideLanguageMode != null
@@ -408,14 +419,17 @@ class MeetingsNotifier extends AsyncNotifier<List<Meeting>> {
     }
   }
 
-  Future<void> summarizeOnly(Meeting meeting) async {
+  Future<void> summarizeOnly(
+    Meeting meeting, {
+    String? overrideProfileId,
+  }) async {
     final settings = await ref.read(llmServiceProvider).loadSettings();
     if (!settings.isConfigured) {
       await saveMeeting(
         meeting.copyWith(
           status: MeetingStatus.transcribed,
           errorMessage:
-              'Đã tách chữ xong! Vào Cài đặt nhập Gemini / OpenAI API Key để tạo tóm tắt AI.',
+              'Chưa cấu hình nhà cung cấp AI. Vào Cài đặt → Thêm API Key (Gemini, Groq, OpenRouter, DeepSeek, Cloudflare...) rồi bấm Test.',
         ),
       );
       return;
@@ -428,13 +442,15 @@ class MeetingsNotifier extends AsyncNotifier<List<Meeting>> {
     await saveMeeting(current);
 
     try {
-      final summary = await ref.read(llmServiceProvider).summarizeMeeting(
+      final result = await ref.read(llmServiceProvider).summarizeMeeting(
             meeting: current,
             settings: settings,
+            overrideProfileId: overrideProfileId,
           );
       await saveMeeting(
         current.copyWith(
-          summaryMarkdown: summary,
+          summaryMarkdown: result.text,
+          summaryModelUsed: result.modelBadge,
           status: MeetingStatus.completed,
         ),
       );
@@ -464,7 +480,11 @@ class MeetingChatNotifier
     return ref.read(databaseServiceProvider).listChatMessages(arg);
   }
 
-  Future<String?> sendQuestion(Meeting meeting, String question) async {
+  Future<String?> sendQuestion(
+    Meeting meeting,
+    String question, {
+    String? overrideProfileId,
+  }) async {
     final trimmed = question.trim();
     if (trimmed.isEmpty || _sending) return null;
 
@@ -484,17 +504,18 @@ class MeetingChatNotifier
 
     try {
       final settings = await ref.read(llmServiceProvider).loadSettings();
-      final reply = await ref.read(llmServiceProvider).chatWithMeeting(
+      final result = await ref.read(llmServiceProvider).chatWithMeeting(
             meeting: meeting,
             history: history,
             userMessage: trimmed,
             settings: settings,
+            overrideProfileId: overrideProfileId,
           );
       final aiMsg = MeetingChatMessage(
         id: const Uuid().v4(),
         meetingId: meeting.id,
         role: 'assistant',
-        content: reply,
+        content: '${result.text}\n\n*— ${result.modelBadge}*',
         createdAt: DateTime.now(),
       );
       await db.insertChatMessage(aiMsg);

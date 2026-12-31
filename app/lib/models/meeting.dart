@@ -64,7 +64,7 @@ class SpeakerSegment {
       };
 }
 
-/// A merged utterance belonging to one speaker (aligned from tinyasr words + speaker segments).
+/// A single message-style conversational turn belonging to one speaker.
 class TranscriptTurn {
   const TranscriptTurn({
     required this.speakerId,
@@ -77,6 +77,13 @@ class TranscriptTurn {
   final double start;
   final double end;
   final String text;
+
+  TranscriptTurn copyWith({String? speakerId}) => TranscriptTurn(
+        speakerId: speakerId ?? this.speakerId,
+        start: start,
+        end: end,
+        text: text,
+      );
 }
 
 class MeetingBookmark {
@@ -147,7 +154,9 @@ class Meeting {
     this.words = const [],
     this.speakerSegments = const [],
     this.speakerNames = const {},
+    this.turnSpeakerOverrides = const {},
     this.summaryMarkdown = '',
+    this.summaryModelUsed = '',
     this.errorMessage,
   });
 
@@ -156,7 +165,8 @@ class Meeting {
   final DateTime createdAt;
   final String participants;
   final String contextNotes;
-  /// 'vi' | 'en' | 'zh' | 'ja' | 'ko' | 'fr' | 'de' | 'auto' (tinylid bilingual) | 'gemini_audio' (online multimodal)
+
+  /// 'vi' | 'en' | 'zh' | 'ja' | 'ko' | 'fr' | 'de' | 'auto' | 'gemini_audio'
   final String languageMode;
   final int durationSeconds;
   final MeetingStatus status;
@@ -167,10 +177,14 @@ class Meeting {
   final List<TranscriptWord> words;
   final List<SpeakerSegment> speakerSegments;
   final Map<String, String> speakerNames;
+
+  /// Manual per-message speaker reassignment: `{turnIndex: speakerId}`.
+  final Map<int, String> turnSpeakerOverrides;
   final String summaryMarkdown;
+  final String summaryModelUsed;
   final String? errorMessage;
 
-  bool get hasDiarization => speakerSegments.isNotEmpty && words.isNotEmpty;
+  bool get hasVoiceDiarization => speakerSegments.isNotEmpty && words.isNotEmpty;
 
   /// Human-friendly display name for a speakerId like "speaker_0" -> "Người nói 1" (or renamed).
   String displaySpeakerName(String speakerId) {
@@ -184,15 +198,39 @@ class Meeting {
     return speakerId;
   }
 
-  /// Align word timestamps from `tinyasr` with speaker intervals from `sherpa_onnx`.
-  List<TranscriptTurn> get turns =>
-      alignWordsToSpeakers(words, speakerSegments);
+  /// Message-style turns for the meeting:
+  /// 1) If acoustic diarization (`sherpa_onnx`) ran -> align words to voice speaker segments
+  /// 2) Else if `tinyasr` word timestamps exist -> automatically split into conversational
+  ///    message bubbles by silence pauses (>= 1.2s) & `tinypar` paragraph breaks!
+  /// 3) Else if plain text exists (e.g. Gemini Audio) -> split by paragraphs.
+  /// Always applies any manual per-turn [turnSpeakerOverrides].
+  List<TranscriptTurn> get turns {
+    final List<TranscriptTurn> base;
+    if (hasVoiceDiarization) {
+      base = alignWordsToSpeakers(words, speakerSegments);
+    } else if (words.isNotEmpty) {
+      base = segmentWordsIntoMessageTurns(words);
+    } else if (transcriptText.trim().isNotEmpty) {
+      base = _segmentPlainTextIntoTurns(transcriptText);
+    } else {
+      base = const [];
+    }
 
-  /// Transcript formatted with `[MM:SS] Speaker:` lines when diarization is available.
+    if (turnSpeakerOverrides.isEmpty) return base;
+    return [
+      for (var i = 0; i < base.length; i++)
+        turnSpeakerOverrides.containsKey(i)
+            ? base[i].copyWith(speakerId: turnSpeakerOverrides[i])
+            : base[i],
+    ];
+  }
+
+  /// Transcript formatted with `[MM:SS] Speaker:` lines for LLM summarization & chat.
   String get formattedTranscriptForLlm {
-    if (!hasDiarization) return transcriptText;
+    final list = turns;
+    if (list.isEmpty) return transcriptText;
     final sb = StringBuffer();
-    for (final turn in turns) {
+    for (final turn in list) {
       final ts = _fmtSeconds(turn.start.round());
       final name = displaySpeakerName(turn.speakerId);
       sb.writeln('[$ts] $name: ${turn.text}');
@@ -214,7 +252,9 @@ class Meeting {
     List<TranscriptWord>? words,
     List<SpeakerSegment>? speakerSegments,
     Map<String, String>? speakerNames,
+    Map<int, String>? turnSpeakerOverrides,
     String? summaryMarkdown,
+    String? summaryModelUsed,
     String? errorMessage,
   }) {
     return Meeting(
@@ -233,7 +273,9 @@ class Meeting {
       words: words ?? this.words,
       speakerSegments: speakerSegments ?? this.speakerSegments,
       speakerNames: speakerNames ?? this.speakerNames,
+      turnSpeakerOverrides: turnSpeakerOverrides ?? this.turnSpeakerOverrides,
       summaryMarkdown: summaryMarkdown ?? this.summaryMarkdown,
+      summaryModelUsed: summaryModelUsed ?? this.summaryModelUsed,
       errorMessage: errorMessage,
     );
   }
@@ -256,7 +298,11 @@ class Meeting {
         'speaker_segments_json':
             jsonEncode(speakerSegments.map((s) => s.toJson()).toList()),
         'speaker_names_json': jsonEncode(speakerNames),
+        'turn_overrides_json': jsonEncode(
+          turnSpeakerOverrides.map((k, v) => MapEntry(k.toString(), v)),
+        ),
         'summary_markdown': summaryMarkdown,
+        'summary_model_used': summaryModelUsed,
         'error_message': errorMessage,
       };
 
@@ -282,6 +328,9 @@ class Meeting {
     final rawNames =
         (jsonDecode((map['speaker_names_json'] as String?) ?? '{}') as Map)
             .map((k, v) => MapEntry(k.toString(), v.toString()));
+    final rawOverrides =
+        (jsonDecode((map['turn_overrides_json'] as String?) ?? '{}') as Map)
+            .map((k, v) => MapEntry(int.parse(k.toString()), v.toString()));
 
     return Meeting(
       id: map['id'] as String,
@@ -303,10 +352,89 @@ class Meeting {
       words: wordList,
       speakerSegments: speakerSegList,
       speakerNames: rawNames,
+      turnSpeakerOverrides: rawOverrides,
       summaryMarkdown: (map['summary_markdown'] as String?) ?? '',
+      summaryModelUsed: (map['summary_model_used'] as String?) ?? '',
       errorMessage: map['error_message'] as String?,
     );
   }
+}
+
+/// Zero-download local turn segmenter: splits `tinyasr` word-level timestamps into
+/// conversational message bubbles whenever a silence pause >= [pauseThresholdSec] or
+/// a `tinypar` paragraph break occurs. Alternates `speaker_0` / `speaker_1` on long pauses
+/// (>= [speakerSwitchGapSec]) as an initial chat-like layout that users can refine or upgrade
+/// with `sherpa_onnx` acoustic diarization.
+List<TranscriptTurn> segmentWordsIntoMessageTurns(
+  List<TranscriptWord> words, {
+  double pauseThresholdSec = 1.1,
+  double speakerSwitchGapSec = 1.6,
+}) {
+  if (words.isEmpty) return const [];
+
+  final turns = <TranscriptTurn>[];
+  final buf = StringBuffer();
+  var turnStart = words.first.start;
+  var prevEnd = words.first.start;
+  var speakerIdx = 0;
+
+  void flush() {
+    final text = buf.toString().trim();
+    if (text.isNotEmpty) {
+      turns.add(
+        TranscriptTurn(
+          speakerId: 'speaker_$speakerIdx',
+          start: turnStart,
+          end: prevEnd,
+          text: text,
+        ),
+      );
+    }
+    buf.clear();
+  }
+
+  for (final w in words) {
+    final isParaBreak = w.text.contains('\n');
+    final cleaned = w.text.replaceAll('\n', ' ').trim();
+    final gap = buf.isEmpty ? 0.0 : (w.start - prevEnd);
+
+    if (buf.isNotEmpty && (isParaBreak || gap >= pauseThresholdSec)) {
+      flush();
+      if (gap >= speakerSwitchGapSec || isParaBreak) {
+        speakerIdx = (speakerIdx + 1) % 2;
+      }
+      turnStart = w.start;
+    }
+
+    if (cleaned.isEmpty) continue;
+    if (buf.isEmpty) {
+      turnStart = w.start;
+    } else if (!w.join) {
+      buf.write(' ');
+    }
+    buf.write(cleaned);
+    prevEnd = w.end;
+  }
+  flush();
+
+  return turns;
+}
+
+List<TranscriptTurn> _segmentPlainTextIntoTurns(String text) {
+  final blocks = text
+      .split(RegExp(r'\n{2,}'))
+      .map((b) => b.trim())
+      .where((b) => b.isNotEmpty)
+      .toList();
+  return [
+    for (var i = 0; i < blocks.length; i++)
+      TranscriptTurn(
+        speakerId: 'speaker_${i % 2}',
+        start: (i * 30).toDouble(),
+        end: ((i + 1) * 30).toDouble(),
+        text: blocks[i],
+      ),
+  ];
 }
 
 /// Maps word-level timestamps from `tinyasr` onto `sherpa_onnx` speaker segments
@@ -317,29 +445,12 @@ List<TranscriptTurn> alignWordsToSpeakers(
   List<SpeakerSegment> segments,
 ) {
   if (words.isEmpty) return const [];
-  if (segments.isEmpty) {
-    final sb = StringBuffer();
-    for (final w in words) {
-      if (sb.isNotEmpty && !w.join && !sb.toString().endsWith('\n')) {
-        sb.write(' ');
-      }
-      sb.write(w.text);
-    }
-    return [
-      TranscriptTurn(
-        speakerId: 'speaker_0',
-        start: words.first.start,
-        end: words.last.end,
-        text: sb.toString().trim(),
-      ),
-    ];
-  }
+  if (segments.isEmpty) return segmentWordsIntoMessageTurns(words);
 
   final sortedSegs = List<SpeakerSegment>.from(segments)
     ..sort((a, b) => a.start.compareTo(b.start));
 
   String pickSpeaker(TranscriptWord w, String? prevSpeaker) {
-    // Paragraph break tokens inherit the previous speaker
     if (w.text.trim().isEmpty) return prevSpeaker ?? sortedSegs.first.speakerId;
 
     String? bestId;
@@ -347,8 +458,8 @@ List<TranscriptTurn> alignWordsToSpeakers(
     for (final seg in sortedSegs) {
       if (seg.end <= w.start) continue;
       if (seg.start >= w.end) break;
-      final overlap =
-          (w.end < seg.end ? w.end : seg.end) - (w.start > seg.start ? w.start : seg.start);
+      final overlap = (w.end < seg.end ? w.end : seg.end) -
+          (w.start > seg.start ? w.start : seg.start);
       if (overlap > bestOverlap) {
         bestOverlap = overlap;
         bestId = seg.speakerId;
@@ -356,7 +467,6 @@ List<TranscriptTurn> alignWordsToSpeakers(
     }
     if (bestId != null) return bestId;
 
-    // Fallback: closest segment within 1.5s of word midpoint
     final mid = (w.start + w.end) * 0.5;
     String? nearestId;
     var nearestDist = double.infinity;
@@ -429,37 +539,267 @@ String _fmtSeconds(int sec) {
   return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
 }
 
-enum LlmProviderType { gemini, openAiCompatible }
+// --- Multi-Provider LLM & Fallback Chain Models ---
 
-class LlmSettings {
-  const LlmSettings({
-    this.provider = LlmProviderType.gemini,
-    this.apiKey = '',
-    this.model = 'gemini-2.5-flash',
-    this.baseUrl = 'https://api.openai.com/v1',
-    this.customPromptHint = '',
+enum LlmProviderPreset {
+  gemini(
+    label: 'Google Gemini',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModel: 'gemini-3.5-flash-lite',
+    suggestedModels: [
+      'gemini-3.5-flash-lite',
+      'gemini-3.5-flash',
+      'gemini-2.5-pro',
+    ],
+    isGeminiNative: true,
+  ),
+  openRouter(
+    label: 'OpenRouter',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'google/gemini-3.5-flash-lite',
+    suggestedModels: [
+      'google/gemini-3.5-flash-lite',
+      'deepseek/deepseek-chat-v3-0324:free',
+      'meta-llama/llama-3.3-70b-instruct:free',
+      'qwen/qwen3-32b',
+    ],
+  ),
+  deepseek(
+    label: 'DeepSeek',
+    defaultBaseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-chat',
+    suggestedModels: ['deepseek-chat', 'deepseek-reasoner'],
+  ),
+  cerebras(
+    label: 'Cerebras',
+    defaultBaseUrl: 'https://api.cerebras.ai/v1',
+    defaultModel: 'llama-3.3-70b',
+    suggestedModels: ['llama-3.3-70b', 'qwen-3-32b', 'llama3.1-8b'],
+  ),
+  groq(
+    label: 'Groq',
+    defaultBaseUrl: 'https://api.groq.com/openai/v1',
+    defaultModel: 'llama-3.3-70b-versatile',
+    suggestedModels: [
+      'llama-3.3-70b-versatile',
+      'qwen/qwen3-32b',
+      'llama-3.1-8b-instant',
+    ],
+  ),
+  vercel(
+    label: 'Vercel AI Gateway',
+    defaultBaseUrl: 'https://ai-gateway.vercel.sh/v1',
+    defaultModel: 'google/gemini-3.5-flash-lite',
+    suggestedModels: [
+      'google/gemini-3.5-flash-lite',
+      'openai/gpt-4o-mini',
+      'anthropic/claude-3.7-sonnet',
+    ],
+  ),
+  xai(
+    label: 'xAI (Grok)',
+    defaultBaseUrl: 'https://api.x.ai/v1',
+    defaultModel: 'grok-3-mini',
+    suggestedModels: ['grok-3-mini', 'grok-3', 'grok-2-latest'],
+  ),
+  nvidiaNim(
+    label: 'NVIDIA NIM',
+    defaultBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    defaultModel: 'meta/llama-3.3-70b-instruct',
+    suggestedModels: [
+      'meta/llama-3.3-70b-instruct',
+      'deepseek-ai/deepseek-r1',
+      'qwen/qwen2.5-72b-instruct',
+    ],
+  ),
+  minimax(
+    label: 'MiniMax',
+    defaultBaseUrl: 'https://api.minimax.io/v1',
+    defaultModel: 'MiniMax-M1',
+    suggestedModels: ['MiniMax-M1', 'MiniMax-Text-01'],
+  ),
+  cloudflare(
+    label: 'Cloudflare Workers AI',
+    defaultBaseUrl:
+        'https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1',
+    defaultModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    suggestedModels: [
+      '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+      '@cf/qwen/qwen2.5-72b-instruct',
+      '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b',
+    ],
+    needsAccountId: true,
+  ),
+  openaiCustom(
+    label: 'OpenAI / Custom URL',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4o-mini',
+    suggestedModels: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4o'],
+  );
+
+  const LlmProviderPreset({
+    required this.label,
+    required this.defaultBaseUrl,
+    required this.defaultModel,
+    required this.suggestedModels,
+    this.isGeminiNative = false,
+    this.needsAccountId = false,
   });
 
-  final LlmProviderType provider;
+  final String label;
+  final String defaultBaseUrl;
+  final String defaultModel;
+  final List<String> suggestedModels;
+  final bool isGeminiNative;
+  final bool needsAccountId;
+}
+
+class LlmProviderProfile {
+  const LlmProviderProfile({
+    required this.id,
+    required this.preset,
+    required this.name,
+    required this.apiKey,
+    required this.model,
+    required this.baseUrl,
+    this.accountId = '',
+    this.enabled = true,
+  });
+
+  factory LlmProviderProfile.fromPreset(
+    LlmProviderPreset preset, {
+    required String id,
+    String apiKey = '',
+  }) =>
+      LlmProviderProfile(
+        id: id,
+        preset: preset,
+        name: preset.label,
+        apiKey: apiKey,
+        model: preset.defaultModel,
+        baseUrl: preset.defaultBaseUrl,
+      );
+
+  factory LlmProviderProfile.fromJson(Map<String, dynamic> json) {
+    final preset = LlmProviderPreset.values.firstWhere(
+      (p) => p.name == json['preset'],
+      orElse: () => LlmProviderPreset.openaiCustom,
+    );
+    return LlmProviderProfile(
+      id: (json['id'] as String?) ?? 'default_${preset.name}',
+      preset: preset,
+      name: (json['name'] as String?) ?? preset.label,
+      apiKey: (json['apiKey'] as String?) ?? '',
+      model: (json['model'] as String?) ?? preset.defaultModel,
+      baseUrl: (json['baseUrl'] as String?) ?? preset.defaultBaseUrl,
+      accountId: (json['accountId'] as String?) ?? '',
+      enabled: (json['enabled'] as bool?) ?? true,
+    );
+  }
+
+  final String id;
+  final LlmProviderPreset preset;
+  final String name;
   final String apiKey;
   final String model;
   final String baseUrl;
-  final String customPromptHint;
+  final String accountId;
+  final bool enabled;
 
-  bool get isConfigured => apiKey.trim().isNotEmpty && model.trim().isNotEmpty;
+  bool get isConfigured {
+    if (apiKey.trim().isEmpty || model.trim().isEmpty) return false;
+    if (preset.needsAccountId &&
+        baseUrl.contains('{account_id}') &&
+        accountId.trim().isEmpty) {
+      return false;
+    }
+    return true;
+  }
 
-  LlmSettings copyWith({
-    LlmProviderType? provider,
+  String get effectiveBaseUrl {
+    var url = baseUrl.trim();
+    if (accountId.trim().isNotEmpty) {
+      url = url.replaceAll('{account_id}', accountId.trim());
+    }
+    return url.replaceAll(RegExp(r'/+$'), '');
+  }
+
+  LlmProviderProfile copyWith({
+    LlmProviderPreset? preset,
+    String? name,
     String? apiKey,
     String? model,
     String? baseUrl,
-    String? customPromptHint,
+    String? accountId,
+    bool? enabled,
   }) =>
-      LlmSettings(
-        provider: provider ?? this.provider,
+      LlmProviderProfile(
+        id: id,
+        preset: preset ?? this.preset,
+        name: name ?? this.name,
         apiKey: apiKey ?? this.apiKey,
         model: model ?? this.model,
         baseUrl: baseUrl ?? this.baseUrl,
+        accountId: accountId ?? this.accountId,
+        enabled: enabled ?? this.enabled,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'preset': preset.name,
+        'name': name,
+        'apiKey': apiKey,
+        'model': model,
+        'baseUrl': baseUrl,
+        'accountId': accountId,
+        'enabled': enabled,
+      };
+}
+
+class LlmSettings {
+  const LlmSettings({
+    this.profiles = const [],
+    this.preferredProfileId,
+    this.customPromptHint = '',
+  });
+
+  /// Ordered list of LLM providers; first enabled & configured runs first,
+  /// remaining enabled & configured profiles act as automatic fallbacks.
+  final List<LlmProviderProfile> profiles;
+
+  /// If null, tries all enabled configured profiles in priority order (auto fallback).
+  /// If set, tries that profile first, then falls back to other enabled profiles.
+  final String? preferredProfileId;
+  final String customPromptHint;
+
+  List<LlmProviderProfile> get activeProfiles =>
+      profiles.where((p) => p.enabled && p.isConfigured).toList();
+
+  bool get isConfigured => activeProfiles.isNotEmpty;
+
+  /// Returns ordered execution chain for a call (optionally preferring [overrideProfileId]).
+  List<LlmProviderProfile> resolveChain({String? overrideProfileId}) {
+    final active = activeProfiles;
+    if (active.isEmpty) return const [];
+    final targetId = overrideProfileId ?? preferredProfileId;
+    if (targetId == null || targetId.isEmpty) return active;
+
+    final primary = active.where((p) => p.id == targetId).toList();
+    final rest = active.where((p) => p.id != targetId).toList();
+    return [...primary, ...rest];
+  }
+
+  LlmSettings copyWith({
+    List<LlmProviderProfile>? profiles,
+    String? preferredProfileId,
+    bool clearPreferredProfile = false,
+    String? customPromptHint,
+  }) =>
+      LlmSettings(
+        profiles: profiles ?? this.profiles,
+        preferredProfileId: clearPreferredProfile
+            ? null
+            : (preferredProfileId ?? this.preferredProfileId),
         customPromptHint: customPromptHint ?? this.customPromptHint,
       );
 }

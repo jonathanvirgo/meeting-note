@@ -243,9 +243,9 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
       final notifier = ref.read(meetingsProvider.notifier);
       await notifier.saveMeeting(meeting);
 
-      // Kick off on-device tinyasr transcription + LLM summary asynchronously
+      // Kick off on-device tinyasr transcription (do NOT auto-summarize; let user inspect text first)
       // ignore: unawaited_futures
-      notifier.transcribeAndSummarize(meeting);
+      notifier.transcribeAndSummarize(meeting, autoSummarize: false);
 
       if (mounted) {
         Navigator.of(context).pop(meeting.id);

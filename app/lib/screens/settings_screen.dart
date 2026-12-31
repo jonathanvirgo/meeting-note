@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:uuid/uuid.dart';
 
 import '../models/meeting.dart';
 import '../providers/meeting_providers.dart';
 import '../services/app_update_service.dart';
+import '../services/llm_summarizer_service.dart';
 import '../services/model_manager_service.dart';
 import '../widgets/update_dialog.dart';
 
@@ -15,16 +17,16 @@ class SettingsScreen extends ConsumerStatefulWidget {
 }
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
-  final _apiKeyCtrl = TextEditingController();
-  final _modelCtrl = TextEditingController();
-  final _baseUrlCtrl = TextEditingController();
   final _promptHintCtrl = TextEditingController();
-  LlmProviderType _provider = LlmProviderType.gemini;
+  List<LlmProviderProfile> _profiles = [];
   bool _initialized = false;
-  bool _obscureKey = true;
+
+  final Map<String, LlmTestResult> _testResults = {};
+  final Set<String> _testingIds = {};
 
   Map<String, String> _installedLangs = const {};
   bool _diarReady = false;
+  int _diarBytes = 0;
   bool _downloadingDiar = false;
   ModelDownloadProgress? _diarProgress;
   String? _downloadingLangCode;
@@ -38,6 +40,93 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     super.initState();
     _refreshModels();
     _loadVersion();
+  }
+
+  @override
+  void dispose() {
+    _promptHintCtrl.dispose();
+    super.dispose();
+  }
+
+  void _syncFrom(LlmSettings s) {
+    if (_initialized) return;
+    _initialized = true;
+    _profiles = List<LlmProviderProfile>.from(s.profiles);
+    _promptHintCtrl.text = s.customPromptHint;
+  }
+
+  Future<void> _persistLlmSettings({bool showToast = false}) async {
+    final next = LlmSettings(
+      profiles: _profiles,
+      customPromptHint: _promptHintCtrl.text.trim(),
+    );
+    await ref.read(llmSettingsProvider.notifier).save(next);
+    if (showToast && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Đã lưu cài đặt AI')),
+      );
+    }
+  }
+
+  Future<void> _testSingleProvider(LlmProviderProfile profile) async {
+    setState(() => _testingIds.add(profile.id));
+    final res = await ref.read(llmServiceProvider).testProvider(profile);
+    if (mounted) {
+      setState(() {
+        _testingIds.remove(profile.id);
+        _testResults[profile.id] = res;
+      });
+    }
+  }
+
+  Future<void> _openProviderEditor({LlmProviderProfile? existing}) async {
+    final edited = await showModalBottomSheet<LlmProviderProfile>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _ProviderEditorSheet(
+        existing: existing,
+        llmService: ref.read(llmServiceProvider),
+      ),
+    );
+    if (edited == null) return;
+
+    setState(() {
+      final idx = _profiles.indexWhere((p) => p.id == edited.id);
+      if (idx >= 0) {
+        _profiles[idx] = edited;
+      } else {
+        _profiles.add(edited);
+      }
+      _testResults.remove(edited.id);
+    });
+    await _persistLlmSettings(showToast: true);
+  }
+
+  Future<void> _moveProfile(int index, int delta) async {
+    final target = index + delta;
+    if (target < 0 || target >= _profiles.length) return;
+    setState(() {
+      final item = _profiles.removeAt(index);
+      _profiles.insert(target, item);
+    });
+    await _persistLlmSettings();
+  }
+
+  Future<void> _toggleProfile(int index, bool enabled) async {
+    setState(() {
+      _profiles[index] = _profiles[index].copyWith(enabled: enabled);
+    });
+    await _persistLlmSettings();
+  }
+
+  Future<void> _deleteProfile(int index) async {
+    final removed = _profiles[index];
+    setState(() {
+      _profiles.removeAt(index);
+      _testResults.remove(removed.id);
+    });
+    await _persistLlmSettings();
   }
 
   Future<void> _loadVersion() async {
@@ -74,7 +163,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         });
       }
     } catch (e) {
-      if (mounted) setState(() => _updateStatusMsg = 'Lỗi kiểm tra cập nhật: $e');
+      if (mounted) {
+        setState(() => _updateStatusMsg = 'Lỗi kiểm tra cập nhật: $e');
+      }
     } finally {
       if (mounted) setState(() => _checkingUpdate = false);
     }
@@ -84,10 +175,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final mgr = ref.read(modelManagerProvider);
     final langs = await mgr.installedLanguageModelPaths();
     final diar = await mgr.isDiarizationReady();
+    final diarBytes = await mgr.diarizationInstalledBytes();
     if (mounted) {
       setState(() {
         _installedLangs = langs;
         _diarReady = diar;
+        _diarBytes = diarBytes;
       });
     }
   }
@@ -115,13 +208,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _downloadDiarization() async {
-    setState(() => _downloadingDiar = true);
+    setState(() {
+      _downloadingDiar = true;
+      _diarProgress = null;
+    });
     try {
       await for (final p
           in ref.read(modelManagerProvider).ensureDiarizationDownloaded()) {
         if (mounted) setState(() => _diarProgress = p);
       }
-      await _refreshModels();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -129,44 +224,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         );
       }
     } finally {
+      await _refreshModels();
       if (mounted) setState(() => _downloadingDiar = false);
     }
   }
 
-  @override
-  void dispose() {
-    _apiKeyCtrl.dispose();
-    _modelCtrl.dispose();
-    _baseUrlCtrl.dispose();
-    _promptHintCtrl.dispose();
-    super.dispose();
-  }
-
-  void _syncFrom(LlmSettings s) {
-    if (_initialized) return;
-    _initialized = true;
-    _provider = s.provider;
-    _apiKeyCtrl.text = s.apiKey;
-    _modelCtrl.text = s.model;
-    _baseUrlCtrl.text = s.baseUrl;
-    _promptHintCtrl.text = s.customPromptHint;
-  }
-
-  Future<void> _save() async {
-    final next = LlmSettings(
-      provider: _provider,
-      apiKey: _apiKeyCtrl.text.trim(),
-      model: _modelCtrl.text.trim(),
-      baseUrl: _baseUrlCtrl.text.trim(),
-      customPromptHint: _promptHintCtrl.text.trim(),
-    );
-    await ref.read(llmSettingsProvider.notifier).save(next);
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Đã lưu cài đặt LLM')),
-      );
-      Navigator.of(context).pop();
-    }
+  Future<void> _resetAndRedownloadDiarization() async {
+    await ref.read(modelManagerProvider).clearDiarizationModels();
+    await _refreshModels();
+    await _downloadDiarization();
   }
 
   @override
@@ -183,6 +249,66 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              // --- SECTION 1: MULTI-PROVIDER LLM & FALLBACK CHAIN ---
+              Row(
+                children: [
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Nhà cung cấp AI & Fallback',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        SizedBox(height: 2),
+                        Text(
+                          'Ưu tiên từ trên xuống. Nếu #1 lỗi/hết quota, tự động chuyển sang #2, #3...',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => _openProviderEditor(),
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('Thêm'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              if (_profiles.isEmpty)
+                const Card(
+                  child: Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text(
+                      'Chưa có nhà cung cấp AI nào. Bấm "+ Thêm" để cấu hình Gemini, OpenRouter, DeepSeek, Cerebras, Groq, Vercel, xAI, NVIDIA NIM, MiniMax hoặc Cloudflare Workers AI.',
+                    ),
+                  ),
+                )
+              else
+                for (var i = 0; i < _profiles.length; i++)
+                  _buildProviderCard(i, _profiles[i]),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _promptHintCtrl,
+                maxLines: 2,
+                decoration: InputDecoration(
+                  labelText: 'Yêu cầu tóm tắt bổ sung (tuỳ chọn)',
+                  hintText: 'VD: Luôn tách rõ phần kỹ thuật và kinh doanh...',
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    icon: const Icon(Icons.save_outlined),
+                    tooltip: 'Lưu ghi chú prompt',
+                    onPressed: () => _persistLlmSettings(showToast: true),
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: 24),
+              // --- SECTION 2: OFFLINE LANGUAGE PACKS ---
               const Text(
                 'Gói ngôn ngữ ngoại tuyến (tinyasr + tinylid)',
                 style: TextStyle(fontWeight: FontWeight.w600),
@@ -207,9 +333,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ],
                 ),
               ),
+
               const SizedBox(height: 16),
+              // --- SECTION 3: OFFLINE SPEAKER DIARIZATION ---
               const Text(
-                'Phân tách người nói (Offline)',
+                'Phân tách người nói theo giọng nói (Offline)',
                 style: TextStyle(fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 8),
@@ -219,7 +347,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     _diarReady ? Icons.check_circle : Icons.groups_outlined,
                     color: _diarReady ? Colors.green : null,
                   ),
-                  title: const Text('sherpa-onnx Pyannote + 3D-Speaker (~31 MB)'),
+                  title: const Text('sherpa-onnx Pyannote + 3D-Speaker (~45 MB)'),
                   subtitle: _downloadingDiar && _diarProgress != null
                       ? Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -234,11 +362,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         )
                       : Text(
                           _diarReady
-                              ? 'Đã tải — Tự động tách Người nói 1, 2... & nhận diện ngôn ngữ từng lượt'
-                              : 'Chưa tải — Bật để biết ai nói câu nào & tách ngôn ngữ theo từng người',
+                              ? 'Đã tải hợp lệ (${(_diarBytes / (1024 * 1024)).toStringAsFixed(1)} MB) — Tự động tách Người nói 1, 2...'
+                              : 'Chưa tải — Bật để tách người nói theo chất giọng (khi chưa tải app vẫn tự tách đoạn theo nhịp ngắt)',
                         ),
                   trailing: _diarReady
-                      ? null
+                      ? IconButton(
+                          icon: const Icon(Icons.refresh),
+                          tooltip: 'Xóa và tải lại model',
+                          onPressed: _downloadingDiar
+                              ? null
+                              : _resetAndRedownloadDiarization,
+                        )
                       : TextButton(
                           onPressed:
                               _downloadingDiar ? null : _downloadDiarization,
@@ -246,94 +380,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         ),
                 ),
               ),
-              const SizedBox(height: 20),
-              const Text(
-                'Nhà cung cấp LLM (BYOK — Tóm tắt, Hỏi đáp AI & Gemini Audio)',
-                style: TextStyle(fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 8),
-              SegmentedButton<LlmProviderType>(
-                segments: const [
-                  ButtonSegment(
-                    value: LlmProviderType.gemini,
-                    label: Text('Gemini API'),
-                  ),
-                  ButtonSegment(
-                    value: LlmProviderType.openAiCompatible,
-                    label: Text('OpenAI / Compatible'),
-                  ),
-                ],
-                selected: {_provider},
-                onSelectionChanged: (selected) {
-                  setState(() {
-                    _provider = selected.first;
-                    if (_provider == LlmProviderType.gemini &&
-                        _modelCtrl.text.startsWith('gpt-')) {
-                      _modelCtrl.text = 'gemini-2.5-flash';
-                    } else if (_provider == LlmProviderType.openAiCompatible &&
-                        _modelCtrl.text.startsWith('gemini-')) {
-                      _modelCtrl.text = 'gpt-4o-mini';
-                    }
-                  });
-                },
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: _apiKeyCtrl,
-                obscureText: _obscureKey,
-                decoration: InputDecoration(
-                  labelText: 'API Key',
-                  border: const OutlineInputBorder(),
-                  suffixIcon: IconButton(
-                    icon: Icon(
-                      _obscureKey ? Icons.visibility : Icons.visibility_off,
-                    ),
-                    onPressed: () => setState(() => _obscureKey = !_obscureKey),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _modelCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Tên model',
-                  hintText: _provider == LlmProviderType.gemini
-                      ? 'gemini-2.5-flash'
-                      : 'gpt-4o-mini',
-                  border: const OutlineInputBorder(),
-                ),
-              ),
-              if (_provider == LlmProviderType.openAiCompatible) ...[
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _baseUrlCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Base URL (OpenAI / OpenRouter / Ollama / Groq)',
-                    hintText: 'https://api.openai.com/v1',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-              ],
-              const SizedBox(height: 12),
-              TextField(
-                controller: _promptHintCtrl,
-                maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: 'Yêu cầu tóm tắt bổ sung (tuỳ chọn)',
-                  hintText: 'VD: Luôn tách rõ phần kỹ thuật và phần kinh doanh...',
-                  border: OutlineInputBorder(),
-                ),
-              ),
+
               const SizedBox(height: 24),
-              FilledButton.icon(
-                onPressed: _save,
-                icon: const Icon(Icons.save_outlined),
-                label: const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Text('Lưu cài đặt'),
-                ),
-              ),
-              const SizedBox(height: 24),
+              // --- SECTION 4: APP VERSION & UPDATER ---
               const Text(
                 'Phiên bản & Cập nhật ứng dụng',
                 style: TextStyle(fontWeight: FontWeight.w600),
@@ -342,7 +391,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               Card(
                 child: ListTile(
                   leading: const Icon(Icons.system_update_alt_outlined),
-                  title: Text(_versionInfo?.displayLabel ?? 'Đang đọc phiên bản...'),
+                  title:
+                      Text(_versionInfo?.displayLabel ?? 'Đang đọc phiên bản...'),
                   subtitle: Text(
                     _updateStatusMsg ??
                         (_versionInfo?.shorebirdAvailable == true
@@ -358,6 +408,144 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ],
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildProviderCard(int index, LlmProviderProfile p) {
+    final testing = _testingIds.contains(p.id);
+    final testRes = _testResults[p.id];
+    final roleLabel = index == 0 ? '#1 Chính' : '#${index + 1} Fallback';
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: index == 0
+                        ? Theme.of(context).colorScheme.primaryContainer
+                        : Theme.of(context).colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    roleLabel,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    p.name,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                Switch(
+                  value: p.enabled,
+                  onChanged: (v) => _toggleProfile(index, v),
+                ),
+              ],
+            ),
+            Text(
+              'Model: ${p.model}',
+              style: const TextStyle(fontSize: 13),
+            ),
+            Text(
+              p.isConfigured
+                  ? 'API Key: ••••••${p.apiKey.length > 4 ? p.apiKey.substring(p.apiKey.length - 4) : ""}'
+                  : '⚠️ Chưa nhập đủ API Key / Account ID',
+              style: TextStyle(
+                fontSize: 12,
+                color: p.isConfigured
+                    ? Theme.of(context).colorScheme.onSurfaceVariant
+                    : Theme.of(context).colorScheme.error,
+              ),
+            ),
+            if (testRes != null) ...[
+              const SizedBox(height: 6),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: testRes.ok
+                      ? Colors.green.withValues(alpha: 0.14)
+                      : Theme.of(context).colorScheme.errorContainer,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  testRes.ok
+                      ? '✅ OK (${testRes.latencyMs} ms): ${testRes.reply}'
+                      : '❌ Lỗi (${testRes.latencyMs} ms): ${testRes.error}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: testRes.ok
+                        ? Colors.green.shade800
+                        : Theme.of(context).colorScheme.onErrorContainer,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: testing ? null : () => _testSingleProvider(p),
+                  icon: testing
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.bolt, size: 16),
+                  label: Text(testing ? 'Đang test...' : 'Test'),
+                ),
+                const SizedBox(width: 6),
+                OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () => _openProviderEditor(existing: p),
+                  child: const Text('Sửa'),
+                ),
+                const Spacer(),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Ưu tiên cao hơn',
+                  icon: const Icon(Icons.arrow_upward, size: 18),
+                  onPressed: index == 0 ? null : () => _moveProfile(index, -1),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Ưu tiên thấp hơn',
+                  icon: const Icon(Icons.arrow_downward, size: 18),
+                  onPressed: index == _profiles.length - 1
+                      ? null
+                      : () => _moveProfile(index, 1),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Xóa provider',
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  onPressed: () => _deleteProfile(index),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -378,7 +566,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const SizedBox(height: 4),
                 LinearProgressIndicator(value: _langProgress!.fraction),
                 const SizedBox(height: 2),
-                Text(_langProgress!.label, style: const TextStyle(fontSize: 12)),
+                Text(_langProgress!.label,
+                    style: const TextStyle(fontSize: 12)),
               ],
             )
           : Text(installed ? 'Đã tải sẵn sàng' : 'Chưa tải'),
@@ -390,6 +579,247 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   : () => _downloadLanguage(pack.code),
               child: Text(downloadingThis ? 'Đang tải...' : 'Tải'),
             ),
+    );
+  }
+}
+
+/// Modal editor to add/edit any of the 11 supported LLM providers and test connection live.
+class _ProviderEditorSheet extends StatefulWidget {
+  const _ProviderEditorSheet({
+    this.existing,
+    required this.llmService,
+  });
+
+  final LlmProviderProfile? existing;
+  final LlmSummarizerService llmService;
+
+  @override
+  State<_ProviderEditorSheet> createState() => _ProviderEditorSheetState();
+}
+
+class _ProviderEditorSheetState extends State<_ProviderEditorSheet> {
+  late LlmProviderPreset _preset;
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _apiKeyCtrl;
+  late final TextEditingController _modelCtrl;
+  late final TextEditingController _baseUrlCtrl;
+  late final TextEditingController _accountIdCtrl;
+  bool _obscureKey = true;
+  bool _testing = false;
+  LlmTestResult? _testResult;
+
+  @override
+  void initState() {
+    super.initState();
+    final e = widget.existing;
+    _preset = e?.preset ?? LlmProviderPreset.gemini;
+    _nameCtrl = TextEditingController(text: e?.name ?? _preset.label);
+    _apiKeyCtrl = TextEditingController(text: e?.apiKey ?? '');
+    _modelCtrl = TextEditingController(text: e?.model ?? _preset.defaultModel);
+    _baseUrlCtrl =
+        TextEditingController(text: e?.baseUrl ?? _preset.defaultBaseUrl);
+    _accountIdCtrl = TextEditingController(text: e?.accountId ?? '');
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _apiKeyCtrl.dispose();
+    _modelCtrl.dispose();
+    _baseUrlCtrl.dispose();
+    _accountIdCtrl.dispose();
+    super.dispose();
+  }
+
+  void _selectPreset(LlmProviderPreset preset) {
+    setState(() {
+      _preset = preset;
+      _nameCtrl.text = preset.label;
+      _modelCtrl.text = preset.defaultModel;
+      _baseUrlCtrl.text = preset.defaultBaseUrl;
+      _testResult = null;
+    });
+  }
+
+  LlmProviderProfile _buildDraft() {
+    return LlmProviderProfile(
+      id: widget.existing?.id ?? const Uuid().v4(),
+      preset: _preset,
+      name: _nameCtrl.text.trim().isEmpty ? _preset.label : _nameCtrl.text.trim(),
+      apiKey: _apiKeyCtrl.text.trim(),
+      model: _modelCtrl.text.trim(),
+      baseUrl: _baseUrlCtrl.text.trim(),
+      accountId: _accountIdCtrl.text.trim(),
+      enabled: widget.existing?.enabled ?? true,
+    );
+  }
+
+  Future<void> _runTest() async {
+    setState(() {
+      _testing = true;
+      _testResult = null;
+    });
+    final res = await widget.llmService.testProvider(_buildDraft());
+    if (mounted) {
+      setState(() {
+        _testing = false;
+        _testResult = res;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 16, 16, bottomInset + 16),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.existing == null
+                  ? 'Thêm nhà cung cấp AI'
+                  : 'Chỉnh sửa ${_preset.label}',
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<LlmProviderPreset>(
+              initialValue: _preset,
+              decoration: const InputDecoration(
+                labelText: 'Chọn Provider',
+                border: OutlineInputBorder(),
+              ),
+              items: [
+                for (final preset in LlmProviderPreset.values)
+                  DropdownMenuItem(
+                    value: preset,
+                    child: Text(preset.label),
+                  ),
+              ],
+              onChanged: (v) {
+                if (v != null) _selectPreset(v);
+              },
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _nameCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Tên hiển thị',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _apiKeyCtrl,
+              obscureText: _obscureKey,
+              decoration: InputDecoration(
+                labelText: _preset == LlmProviderPreset.cloudflare
+                    ? 'Cloudflare API Token (Workers AI)'
+                    : 'API Key',
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscureKey ? Icons.visibility : Icons.visibility_off,
+                  ),
+                  onPressed: () => setState(() => _obscureKey = !_obscureKey),
+                ),
+              ),
+            ),
+            if (_preset.needsAccountId) ...[
+              const SizedBox(height: 12),
+              TextField(
+                controller: _accountIdCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Cloudflare Account ID',
+                  hintText: 'Lấy trong Cloudflare Dashboard → Workers AI',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            TextField(
+              controller: _modelCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Tên model',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final m in _preset.suggestedModels)
+                  ActionChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(m, style: const TextStyle(fontSize: 11)),
+                    onPressed: () => setState(() => _modelCtrl.text = m),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _baseUrlCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Base URL',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_testResult != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: _testResult!.ok
+                      ? Colors.green.withValues(alpha: 0.14)
+                      : Theme.of(context).colorScheme.errorContainer,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  _testResult!.ok
+                      ? '✅ Kết nối thành công (${_testResult!.latencyMs} ms): ${_testResult!.reply}'
+                      : '❌ Thất bại (${_testResult!.latencyMs} ms): ${_testResult!.error}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: _testResult!.ok
+                        ? Colors.green.shade800
+                        : Theme.of(context).colorScheme.onErrorContainer,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _testing ? null : _runTest,
+                  icon: _testing
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.bolt),
+                  label: Text(_testing ? 'Đang test...' : 'Test model'),
+                ),
+                const Spacer(),
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Hủy'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, _buildDraft()),
+                  child: const Text('Lưu'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

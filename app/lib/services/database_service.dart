@@ -12,7 +12,7 @@ class DatabaseService {
     final path = p.join(dbDir, 'meetings.db');
     _db = await openDatabase(
       path,
-      version: 3,
+      version: 4,
       onCreate: (db, _) async {
         await db.execute('''
           CREATE TABLE meetings (
@@ -31,7 +31,9 @@ class DatabaseService {
             words_json TEXT DEFAULT '[]',
             speaker_segments_json TEXT DEFAULT '[]',
             speaker_names_json TEXT DEFAULT '{}',
+            turn_overrides_json TEXT DEFAULT '{}',
             summary_markdown TEXT DEFAULT '',
+            summary_model_used TEXT DEFAULT '',
             error_message TEXT
           )
         ''');
@@ -50,6 +52,14 @@ class DatabaseService {
         if (oldVersion < 3) {
           await db.execute(
             "ALTER TABLE meetings ADD COLUMN language_mode TEXT DEFAULT 'vi'",
+          );
+        }
+        if (oldVersion < 4) {
+          await db.execute(
+            "ALTER TABLE meetings ADD COLUMN turn_overrides_json TEXT DEFAULT '{}'",
+          );
+          await db.execute(
+            "ALTER TABLE meetings ADD COLUMN summary_model_used TEXT DEFAULT ''",
           );
         }
       },

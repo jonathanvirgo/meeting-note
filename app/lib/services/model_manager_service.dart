@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:archive/archive.dart';
 import 'package:http/http.dart' as http;
@@ -55,10 +56,10 @@ class ModelDownloadProgress {
   final double fraction;
 }
 
-/// Manages downloading and extracting:
+/// Manages downloading, validating, and extracting:
 /// 1) Core tinyasr bundle (`vi.tzf`, `silero_vad.onnx`, `tinypar.tpar`, `tinylid.bin`)
-/// 2) Optional foreign language packs (`en`, `zh`, `ja`, `ko`, `fr`, `de`) for international meetings
-/// 3) Optional Speaker Diarization bundle (`pyannote-segmentation-3-0` + `3dspeaker` embedding)
+/// 2) Optional foreign language packs (`en`, `zh`, `ja`, `ko`, `fr`, `de`)
+/// 3) Optional Speaker Diarization bundle (`pyannote-segmentation-3-0` + `3dspeaker` embedding, ~45 MB)
 class ModelManagerService {
   static const _tinyAsrBaseUrl =
       'https://raw.githubusercontent.com/dkaraush/tinyasr/main/models';
@@ -66,6 +67,17 @@ class ModelManagerService {
       'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2';
   static const _embeddingUrl =
       'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx';
+
+  // Minimum valid extracted file sizes (bytes) to reject 0-byte or truncated files
+  static const int minAsrBytes = 10 * 1024 * 1024; // >= 10 MB
+  static const int minVadBytes = 500 * 1024; // >= 500 KB
+  static const int minParaBytes = 100 * 1024; // >= 100 KB
+  static const int minLidBytes = 1 * 1024 * 1024; // >= 1 MB
+  static const int minSegBytes = 1 * 1024 * 1024; // >= 1 MB (pyannote model.onnx ~5.9 MB)
+  static const int minEmbBytes = 30 * 1024 * 1024; // >= 30 MB (3dspeaker ~39.6 MB)
+
+  /// Prevents concurrent download streams from racing on the same target files.
+  static final Set<String> _activeLocks = <String>{};
 
   static const supportedLanguages = <AsrLanguagePack>[
     AsrLanguagePack(
@@ -117,6 +129,16 @@ class ModelManagerService {
     );
   }
 
+  static bool isValidFile(String path, int minBytes) {
+    final f = File(path);
+    if (!f.existsSync()) return false;
+    try {
+      return f.lengthSync() >= minBytes;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<Directory> _modelsDir() async {
     final support = await getApplicationSupportDirectory();
     final dir = Directory(p.join(support.path, 'tinyasr_models'));
@@ -150,28 +172,29 @@ class ModelManagerService {
 
   Future<bool> isReady() async {
     final paths = await getPaths(languageCode: 'vi');
-    return File(paths.asrPath).existsSync() &&
-        File(paths.vadPath).existsSync() &&
-        File(paths.paraPath).existsSync();
+    return isValidFile(paths.asrPath, minAsrBytes) &&
+        isValidFile(paths.vadPath, minVadBytes) &&
+        isValidFile(paths.paraPath, minParaBytes);
   }
 
   Future<bool> isLanguageDownloaded(String code) async {
     final paths = await getPaths(languageCode: code);
-    return File(paths.asrPath).existsSync();
+    return isValidFile(paths.asrPath, minAsrBytes);
   }
 
   Future<bool> isLidReady() async {
     final paths = await getPaths();
-    return File(paths.lidPath).existsSync() && File(paths.vadPath).existsSync();
+    return isValidFile(paths.lidPath, minLidBytes) &&
+        isValidFile(paths.vadPath, minVadBytes);
   }
 
-  /// Returns map of `{langCode: modelFilePath}` for all downloaded ASR language packs.
+  /// Returns map of `{langCode: modelFilePath}` for all valid downloaded ASR language packs.
   Future<Map<String, String>> installedLanguageModelPaths() async {
     final dir = await _modelsDir();
     final result = <String, String>{};
     for (final pack in supportedLanguages) {
       final path = p.join(dir.path, pack.extractedFileName);
-      if (File(path).existsSync()) {
+      if (isValidFile(path, minAsrBytes)) {
         result[pack.code] = path;
         if (pack.code == 'fr') {
           result['de'] = path;
@@ -183,26 +206,44 @@ class ModelManagerService {
 
   Future<bool> isDiarizationReady() async {
     final paths = await getDiarizationPaths();
-    return File(paths.segmentationPath).existsSync() &&
-        File(paths.embeddingPath).existsSync();
+    return isValidFile(paths.segmentationPath, minSegBytes) &&
+        isValidFile(paths.embeddingPath, minEmbBytes);
+  }
+
+  /// Returns total size in bytes of installed diarization models (0 if incomplete).
+  Future<int> diarizationInstalledBytes() async {
+    if (!await isDiarizationReady()) return 0;
+    final paths = await getDiarizationPaths();
+    return File(paths.segmentationPath).lengthSync() +
+        File(paths.embeddingPath).lengthSync();
+  }
+
+  /// Deletes diarization files (and leftover temp files) so user can force a clean re-download.
+  Future<void> clearDiarizationModels() async {
+    final paths = await getDiarizationPaths();
+    await _deleteIfExists(paths.segmentationPath);
+    await _deleteIfExists(paths.embeddingPath);
+    await _cleanupLeftoverTemps();
   }
 
   /// Downloads core Vietnamese + VAD + Paragrapher + Language ID (`tinylid.bin`) bundle.
   Stream<ModelDownloadProgress> ensureDownloaded() async* {
+    if (!_activeLocks.add('core')) {
+      throw StateError('Đang có tiến trình tải bộ model tiếng Việt chạy sẵn.');
+    }
     final paths = await getPaths(languageCode: 'vi');
-    final items = <(String, String, String)>[
-      ('vi.tzf.gz', paths.asrPath, 'Model tiếng Việt (35 MB)'),
-      ('silero_vad.onnx.gz', paths.vadPath, 'Silero VAD (2 MB)'),
-      ('tinypar.tpar.gz', paths.paraPath, 'Chia đoạn văn bản (0.7 MB)'),
-      ('tinylid.bin.gz', paths.lidPath, 'Nhận diện ngôn ngữ tinylid (4 MB)'),
+    final items = <(String, String, String, int)>[
+      ('vi.tzf.gz', paths.asrPath, 'Model tiếng Việt (35 MB)', minAsrBytes),
+      ('silero_vad.onnx.gz', paths.vadPath, 'Silero VAD (2 MB)', minVadBytes),
+      ('tinypar.tpar.gz', paths.paraPath, 'Chia đoạn văn bản (0.7 MB)', minParaBytes),
+      ('tinylid.bin.gz', paths.lidPath, 'Nhận diện ngôn ngữ tinylid (4 MB)', minLidBytes),
     ];
 
     final client = http.Client();
     try {
       for (var idx = 0; idx < items.length; idx++) {
-        final (gzName, outPath, label) = items[idx];
-        final outFile = File(outPath);
-        if (await outFile.exists()) {
+        final (gzName, outPath, label, minBytes) = items[idx];
+        if (isValidFile(outPath, minBytes)) {
           yield ModelDownloadProgress(
             label: '$label (đã có)',
             fraction: (idx + 1) / items.length,
@@ -210,27 +251,33 @@ class ModelManagerService {
           continue;
         }
 
-        await for (final frac in _downloadFile(
-          client,
-          '$_tinyAsrBaseUrl/$gzName',
-          '$outPath.gz.part',
-        )) {
+        final tempGz = _uniqueTempPath('$outPath.gz');
+        try {
+          await for (final frac in _downloadFile(
+            client,
+            '$_tinyAsrBaseUrl/$gzName',
+            tempGz,
+          )) {
+            yield ModelDownloadProgress(
+              label: 'Đang tải $label...',
+              fraction: ((idx + frac * 0.9) / items.length).clamp(0.0, 1.0),
+            );
+          }
+
           yield ModelDownloadProgress(
-            label: 'Đang tải $label...',
-            fraction: ((idx + frac * 0.9) / items.length).clamp(0.0, 1.0),
+            label: 'Đang giải nén $label...',
+            fraction: ((idx + 0.95) / items.length).clamp(0.0, 1.0),
           );
+
+          await _gunzipAtomic(tempGz, outPath, minBytes: minBytes);
+        } finally {
+          await _deleteIfExists(tempGz);
         }
-
-        yield ModelDownloadProgress(
-          label: 'Đang giải nén $label...',
-          fraction: ((idx + 0.95) / items.length).clamp(0.0, 1.0),
-        );
-
-        await _gunzipAtomic('$outPath.gz.part', outPath);
       }
       yield const ModelDownloadProgress(label: 'Sẵn sàng', fraction: 1.0);
     } finally {
       client.close();
+      _activeLocks.remove('core');
     }
   }
 
@@ -238,39 +285,53 @@ class ModelManagerService {
   /// plus `tinylid.bin` if not yet present.
   Stream<ModelDownloadProgress> downloadLanguagePack(String code) async* {
     final pack = packForCode(code);
+    final lockKey = 'lang_${pack.code}';
+    if (!_activeLocks.add(lockKey)) {
+      throw StateError('Đang tải gói ${pack.label}, vui lòng chờ hoàn tất.');
+    }
     final paths = await getPaths(languageCode: pack.code);
     final client = http.Client();
     try {
-      if (!File(paths.lidPath).existsSync()) {
-        await for (final frac in _downloadFile(
-          client,
-          '$_tinyAsrBaseUrl/tinylid.bin.gz',
-          '${paths.lidPath}.gz.part',
-        )) {
-          yield ModelDownloadProgress(
-            label: 'Đang tải tinylid (~4 MB)...',
-            fraction: frac * 0.15,
-          );
+      if (!isValidFile(paths.lidPath, minLidBytes)) {
+        final tempLid = _uniqueTempPath('${paths.lidPath}.gz');
+        try {
+          await for (final frac in _downloadFile(
+            client,
+            '$_tinyAsrBaseUrl/tinylid.bin.gz',
+            tempLid,
+          )) {
+            yield ModelDownloadProgress(
+              label: 'Đang tải tinylid (~4 MB)...',
+              fraction: frac * 0.15,
+            );
+          }
+          await _gunzipAtomic(tempLid, paths.lidPath, minBytes: minLidBytes);
+        } finally {
+          await _deleteIfExists(tempLid);
         }
-        await _gunzipAtomic('${paths.lidPath}.gz.part', paths.lidPath);
       }
 
-      if (!File(paths.asrPath).existsSync()) {
-        await for (final frac in _downloadFile(
-          client,
-          '$_tinyAsrBaseUrl/${pack.gzFileName}',
-          '${paths.asrPath}.gz.part',
-        )) {
+      if (!isValidFile(paths.asrPath, minAsrBytes)) {
+        final tempAsr = _uniqueTempPath('${paths.asrPath}.gz');
+        try {
+          await for (final frac in _downloadFile(
+            client,
+            '$_tinyAsrBaseUrl/${pack.gzFileName}',
+            tempAsr,
+          )) {
+            yield ModelDownloadProgress(
+              label: 'Đang tải ${pack.label} (${pack.sizeHint})...',
+              fraction: 0.15 + frac * 0.8,
+            );
+          }
           yield ModelDownloadProgress(
-            label: 'Đang tải ${pack.label} (${pack.sizeHint})...',
-            fraction: 0.15 + frac * 0.8,
+            label: 'Đang giải nén ${pack.label}...',
+            fraction: 0.97,
           );
+          await _gunzipAtomic(tempAsr, paths.asrPath, minBytes: minAsrBytes);
+        } finally {
+          await _deleteIfExists(tempAsr);
         }
-        yield ModelDownloadProgress(
-          label: 'Đang giải nén ${pack.label}...',
-          fraction: 0.97,
-        );
-        await _gunzipAtomic('${paths.asrPath}.gz.part', paths.asrPath);
       }
 
       yield ModelDownloadProgress(
@@ -279,55 +340,65 @@ class ModelManagerService {
       );
     } finally {
       client.close();
+      _activeLocks.remove(lockKey);
     }
   }
 
-  /// Downloads and extracts the offline speaker diarization models (~31 MB total).
+  /// Downloads and extracts the offline speaker diarization models (~45 MB total).
   Stream<ModelDownloadProgress> ensureDiarizationDownloaded() async* {
+    if (!_activeLocks.add('diarization')) {
+      throw StateError('Đang tải model phân tách người nói, vui lòng chờ hoàn tất.');
+    }
     final paths = await getDiarizationPaths();
     final client = http.Client();
     try {
-      if (!File(paths.segmentationPath).existsSync()) {
-        final tarPath = '${paths.segmentationPath}.tar.bz2.part';
-        await for (final frac in _downloadFile(client, _pyannoteUrl, tarPath)) {
-          yield ModelDownloadProgress(
-            label: 'Đang tải Pyannote Segmentation (~6 MB)...',
-            fraction: frac * 0.35,
-          );
-        }
-
-        yield const ModelDownloadProgress(
-          label: 'Đang giải nén Pyannote Segmentation...',
-          fraction: 0.4,
-        );
-        final bz2Bytes = await File(tarPath).readAsBytes();
-        final tarBytes = BZip2Decoder().decodeBytes(bz2Bytes);
-        final archive = TarDecoder().decodeBytes(tarBytes);
-        ArchiveFile? onnxEntry;
-        for (final f in archive.files) {
-          if (f.isFile && f.name.endsWith('model.onnx')) {
-            onnxEntry = f;
-            break;
+      // 1) Pyannote 3.0 segmentation (~6.6 MB .tar.bz2 -> ~5.9 MB model.onnx)
+      if (!isValidFile(paths.segmentationPath, minSegBytes)) {
+        await _deleteIfExists(paths.segmentationPath);
+        final tempTar = _uniqueTempPath('${paths.segmentationPath}.tar.bz2');
+        final tempSeg = _uniqueTempPath('${paths.segmentationPath}.tmp');
+        try {
+          await for (final frac in _downloadFile(client, _pyannoteUrl, tempTar)) {
+            yield ModelDownloadProgress(
+              label: 'Đang tải Pyannote Segmentation (~7 MB)...',
+              fraction: frac * 0.30,
+            );
           }
+
+          yield const ModelDownloadProgress(
+            label: 'Đang giải nén Pyannote Segmentation...',
+            fraction: 0.35,
+          );
+
+          // Decode bzip2 + tar off the UI thread so the screen stays responsive
+          await Isolate.run(() => _extractPyannoteOnnxSync(tempTar, tempSeg));
+          await _safeReplaceFile(tempSeg, paths.segmentationPath, minBytes: minSegBytes);
+        } finally {
+          await _deleteIfExists(tempTar);
+          await _deleteIfExists(tempSeg);
         }
-        if (onnxEntry == null) {
-          throw Exception('Không tìm thấy model.onnx trong gói Pyannote');
-        }
-        final tmpSeg = File('${paths.segmentationPath}.tmp');
-        await tmpSeg.writeAsBytes(onnxEntry.content as List<int>, flush: true);
-        await tmpSeg.rename(paths.segmentationPath);
-        await File(tarPath).delete();
       }
 
-      if (!File(paths.embeddingPath).existsSync()) {
-        final partPath = '${paths.embeddingPath}.part';
-        await for (final frac in _downloadFile(client, _embeddingUrl, partPath)) {
-          yield ModelDownloadProgress(
-            label: 'Đang tải Speaker Embedding (~25 MB)...',
-            fraction: 0.45 + frac * 0.55,
-          );
+      // 2) 3D-Speaker embedding model (~38 MB .onnx)
+      if (!isValidFile(paths.embeddingPath, minEmbBytes)) {
+        await _deleteIfExists(paths.embeddingPath);
+        final tempEmb = _uniqueTempPath('${paths.embeddingPath}.part');
+        try {
+          await for (final frac in _downloadFile(client, _embeddingUrl, tempEmb)) {
+            yield ModelDownloadProgress(
+              label: 'Đang tải Speaker Embedding (~38 MB)...',
+              fraction: 0.40 + frac * 0.58,
+            );
+          }
+          await _safeReplaceFile(tempEmb, paths.embeddingPath, minBytes: minEmbBytes);
+        } finally {
+          await _deleteIfExists(tempEmb);
         }
-        await File(partPath).rename(paths.embeddingPath);
+      }
+
+      // Final integrity check before reporting ready
+      if (!await isDiarizationReady()) {
+        throw Exception('File model phân tách người nói không đạt dung lượng hợp lệ sau khi tải.');
       }
 
       yield const ModelDownloadProgress(
@@ -336,16 +407,82 @@ class ModelManagerService {
       );
     } finally {
       client.close();
+      _activeLocks.remove('diarization');
     }
   }
 
-  Future<void> _gunzipAtomic(String gzPartPath, String outPath) async {
-    final gzFile = File(gzPartPath);
-    final decompressed = gzip.decode(await gzFile.readAsBytes());
-    final tmpOut = File('$outPath.tmp');
-    await tmpOut.writeAsBytes(decompressed, flush: true);
-    await tmpOut.rename(outPath);
-    await gzFile.delete();
+  String _uniqueTempPath(String prefix) =>
+      '$prefix.${DateTime.now().microsecondsSinceEpoch}.tmp';
+
+  Future<void> _gunzipAtomic(
+    String gzPath,
+    String outPath, {
+    required int minBytes,
+  }) async {
+    final tmpOut = _uniqueTempPath(outPath);
+    try {
+      await Isolate.run(() {
+        final compressed = File(gzPath).readAsBytesSync();
+        final decompressed = gzip.decode(compressed);
+        File(tmpOut).writeAsBytesSync(decompressed, flush: true);
+      });
+      await _safeReplaceFile(tmpOut, outPath, minBytes: minBytes);
+    } finally {
+      await _deleteIfExists(tmpOut);
+    }
+  }
+
+  /// Moves [srcPath] to [destPath] safely after verifying file size, falling back to
+  /// copy+delete if the OS filesystem rejects atomic rename.
+  Future<void> _safeReplaceFile(
+    String srcPath,
+    String destPath, {
+    required int minBytes,
+  }) async {
+    final src = File(srcPath);
+    if (!await src.exists()) {
+      throw FileSystemException('File tạm không tồn tại sau khi tải', srcPath);
+    }
+    final size = await src.length();
+    if (size < minBytes) {
+      throw FormatException(
+        'File tải về chưa đủ dung lượng ($size bytes < tối thiểu $minBytes bytes).',
+      );
+    }
+
+    final dest = File(destPath);
+    if (await dest.exists()) {
+      await dest.delete();
+    }
+
+    try {
+      await src.rename(destPath);
+    } on FileSystemException {
+      // Fallback for filesystems where rename fails across mounts or locked handles
+      await src.copy(destPath);
+      await _deleteIfExists(srcPath);
+    }
+  }
+
+  Future<void> _deleteIfExists(String path) async {
+    try {
+      final f = File(path);
+      if (await f.exists()) {
+        await f.delete();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _cleanupLeftoverTemps() async {
+    try {
+      final dir = await _modelsDir();
+      for (final entity in dir.listSync()) {
+        if (entity is File &&
+            (entity.path.endsWith('.tmp') || entity.path.endsWith('.part'))) {
+          await _deleteIfExists(entity.path);
+        }
+      }
+    } catch (_) {}
   }
 
   Stream<double> _downloadFile(
@@ -363,11 +500,48 @@ class ModelManagerService {
     final sink = outFile.openWrite();
     var received = 0;
 
-    await for (final chunk in response.stream) {
-      sink.add(chunk);
-      received += chunk.length;
-      yield total > 0 ? (received / total).clamp(0.0, 1.0) : 0.5;
+    try {
+      await for (final chunk in response.stream) {
+        sink.add(chunk);
+        received += chunk.length;
+        yield total > 0 ? (received / total).clamp(0.0, 1.0) : 0.5;
+      }
+      await sink.flush();
+      await sink.close();
+    } catch (e) {
+      try {
+        await sink.close();
+      } catch (_) {}
+      await _deleteIfExists(destPath);
+      rethrow;
     }
-    await sink.close();
+
+    if (total > 0 && received != total) {
+      await _deleteIfExists(destPath);
+      throw HttpException(
+        'Kết nối bị ngắt giữa chừng khi tải ($received / $total bytes). Vui lòng thử lại.',
+      );
+    }
+    if (received == 0) {
+      await _deleteIfExists(destPath);
+      throw const HttpException('Server trả về file rỗng (0 bytes).');
+    }
   }
+}
+
+void _extractPyannoteOnnxSync(String tarBz2Path, String outPath) {
+  final bz2Bytes = File(tarBz2Path).readAsBytesSync();
+  final tarBytes = BZip2Decoder().decodeBytes(bz2Bytes);
+  final archive = TarDecoder().decodeBytes(tarBytes);
+  ArchiveFile? onnxEntry;
+  for (final f in archive.files) {
+    if (f.isFile && f.name.endsWith('model.onnx')) {
+      onnxEntry = f;
+      break;
+    }
+  }
+  if (onnxEntry == null) {
+    throw Exception('Không tìm thấy model.onnx trong gói Pyannote');
+  }
+  File(outPath).writeAsBytesSync(onnxEntry.content as List<int>, flush: true);
 }

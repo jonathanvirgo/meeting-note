@@ -6,16 +6,49 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/meeting.dart';
 import '../providers/meeting_providers.dart';
 import '../services/model_manager_service.dart';
+import 'settings_screen.dart';
 
-class MeetingDetailScreen extends ConsumerWidget {
+class MeetingDetailScreen extends ConsumerStatefulWidget {
   const MeetingDetailScreen({super.key, required this.meetingId});
 
   final String meetingId;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<MeetingDetailScreen> createState() =>
+      _MeetingDetailScreenState();
+}
+
+class _MeetingDetailScreenState extends ConsumerState<MeetingDetailScreen>
+    with SingleTickerProviderStateMixin {
+  late final TabController _tabController;
+  String? _selectedProfileId; // null = Auto Fallback chain
+
+  @override
+  void initState() {
+    super.initState();
+    // Tab 0 = Bản ghi (default!), Tab 1 = Tóm tắt AI, Tab 2 = Hỏi đáp AI
+    _tabController = TabController(length: 3, vsync: this, initialIndex: 0);
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final meetingsAsync = ref.watch(meetingsProvider);
+    final settingsAsync = ref.watch(llmSettingsProvider);
     final notifier = ref.read(meetingsProvider.notifier);
+    final llmSettings = settingsAsync.valueOrNull ?? const LlmSettings();
+
+    // Ensure selected profile still exists in activeProfiles
+    final activeProfiles = llmSettings.activeProfiles;
+    if (_selectedProfileId != null &&
+        !activeProfiles.any((p) => p.id == _selectedProfileId)) {
+      _selectedProfileId = null;
+    }
 
     return meetingsAsync.when(
       loading: () => const Scaffold(
@@ -26,7 +59,7 @@ class MeetingDetailScreen extends ConsumerWidget {
         body: Center(child: Text('Lỗi: $err')),
       ),
       data: (list) {
-        final meeting = list.where((m) => m.id == meetingId).firstOrNull;
+        final meeting = list.where((m) => m.id == widget.meetingId).firstOrNull;
         if (meeting == null) {
           return Scaffold(
             appBar: AppBar(),
@@ -36,129 +69,175 @@ class MeetingDetailScreen extends ConsumerWidget {
 
         final progress = notifier.progressOf(meeting.id);
 
-        return DefaultTabController(
-          length: 3,
-          child: Scaffold(
-            appBar: AppBar(
-              title: Text(meeting.title),
-              actions: [
-                IconButton(
-                  icon: const Icon(Icons.copy_outlined),
-                  tooltip: 'Sao chép biên bản',
-                  onPressed: () {
-                    final content = meeting.summaryMarkdown.isNotEmpty
-                        ? meeting.summaryMarkdown
-                        : meeting.formattedTranscriptForLlm;
-                    Clipboard.setData(ClipboardData(text: content));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Đã sao chép vào bộ nhớ tạm')),
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(meeting.title),
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.copy_outlined),
+                tooltip: 'Sao chép nội dung',
+                onPressed: () {
+                  final content = _tabController.index == 1 &&
+                          meeting.summaryMarkdown.isNotEmpty
+                      ? meeting.summaryMarkdown
+                      : meeting.formattedTranscriptForLlm;
+                  Clipboard.setData(ClipboardData(text: content));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Đã sao chép vào bộ nhớ tạm')),
+                  );
+                },
+              ),
+              PopupMenuButton<String>(
+                onSelected: (value) async {
+                  if (value == 'retranscribe') {
+                    await notifier.transcribeAndSummarize(
+                      meeting,
+                      autoSummarize: false,
                     );
-                  },
+                  } else if (value == 'retranscribe_auto') {
+                    await notifier.transcribeAndSummarize(
+                      meeting,
+                      autoSummarize: false,
+                      overrideLanguageMode: 'auto',
+                    );
+                  } else if (value == 'retranscribe_gemini') {
+                    await notifier.transcribeAndSummarize(
+                      meeting,
+                      autoSummarize: false,
+                      overrideLanguageMode: 'gemini_audio',
+                    );
+                  } else if (value == 'diarize') {
+                    await notifier.diarizeOnly(
+                      meeting,
+                      autoSummarizeAfter: false,
+                    );
+                  } else if (value == 'resummarize') {
+                    _tabController.animateTo(1);
+                    await notifier.summarizeOnly(
+                      meeting,
+                      overrideProfileId: _selectedProfileId,
+                    );
+                  } else if (value == 'settings') {
+                    await Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const SettingsScreen()),
+                    );
+                    ref.invalidate(llmSettingsProvider);
+                  } else if (value == 'delete') {
+                    await notifier.deleteMeeting(meeting);
+                    if (context.mounted) Navigator.of(context).pop();
+                  }
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(
+                    value: 'retranscribe',
+                    child: Text('Chạy lại tách chữ (tinyasr)'),
+                  ),
+                  PopupMenuItem(
+                    value: 'retranscribe_auto',
+                    child: Text('Tách chữ tự động đa ngôn ngữ (offline)'),
+                  ),
+                  PopupMenuItem(
+                    value: 'retranscribe_gemini',
+                    child: Text('Tách chữ bằng Gemini Audio (online)'),
+                  ),
+                  PopupMenuItem(
+                    value: 'diarize',
+                    child: Text('Tách người nói theo giọng (sherpa-onnx)'),
+                  ),
+                  PopupMenuItem(
+                    value: 'resummarize',
+                    child: Text('Tạo lại tóm tắt AI'),
+                  ),
+                  PopupMenuItem(
+                    value: 'settings',
+                    child: Text('Cài đặt & Test Model AI'),
+                  ),
+                  PopupMenuItem(
+                    value: 'delete',
+                    child: Text('Xóa cuộc họp'),
+                  ),
+                ],
+              ),
+            ],
+            bottom: TabBar(
+              controller: _tabController,
+              tabs: const [
+                Tab(icon: Icon(Icons.forum_outlined), text: 'Bản ghi'),
+                Tab(icon: Icon(Icons.summarize_outlined), text: 'Tóm tắt AI'),
+                Tab(icon: Icon(Icons.chat_bubble_outline), text: 'Hỏi đáp AI'),
+              ],
+            ),
+          ),
+          body: Column(
+            children: [
+              if (meeting.status == MeetingStatus.transcribing)
+                _ProgressBarBanner(
+                  label:
+                      'Đang tách chữ trên thiết bị bằng tinyasr (${((progress ?? 0) * 100).toStringAsFixed(0)}%)...',
+                  value: progress,
                 ),
-                PopupMenuButton<String>(
-                  onSelected: (value) async {
-                    if (value == 'retranscribe') {
-                      await notifier.transcribeAndSummarize(meeting);
-                    } else if (value == 'retranscribe_auto') {
-                      await notifier.transcribeAndSummarize(
+              if (meeting.status == MeetingStatus.diarizing)
+                _ProgressBarBanner(
+                  label:
+                      'Đang phân tách người nói theo giọng nói (${((progress ?? 0) * 100).toStringAsFixed(0)}%)...',
+                  value: progress,
+                ),
+              if (meeting.status == MeetingStatus.summarizing)
+                const _ProgressBarBanner(
+                  label: 'Đang gọi AI tạo biên bản cuộc họp (tự động fallback nếu lỗi)...',
+                  value: null,
+                ),
+              if (meeting.errorMessage != null &&
+                  meeting.errorMessage!.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  color: Theme.of(context).colorScheme.errorContainer,
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    meeting.errorMessage!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onErrorContainer,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: TabBarView(
+                  controller: _tabController,
+                  children: [
+                    _TranscriptMessageTab(
+                      meeting: meeting,
+                      activeProfiles: activeProfiles,
+                      selectedProfileId: _selectedProfileId,
+                      onProfileChanged: (id) =>
+                          setState(() => _selectedProfileId = id),
+                      onTriggerSummarize: () async {
+                        _tabController.animateTo(1);
+                        await notifier.summarizeOnly(
+                          meeting,
+                          overrideProfileId: _selectedProfileId,
+                        );
+                      },
+                    ),
+                    _SummaryTab(
+                      meeting: meeting,
+                      activeProfiles: activeProfiles,
+                      selectedProfileId: _selectedProfileId,
+                      onProfileChanged: (id) =>
+                          setState(() => _selectedProfileId = id),
+                      onSummarize: () => notifier.summarizeOnly(
                         meeting,
-                        overrideLanguageMode: 'auto',
-                      );
-                    } else if (value == 'retranscribe_gemini') {
-                      await notifier.transcribeAndSummarize(
-                        meeting,
-                        overrideLanguageMode: 'gemini_audio',
-                      );
-                    } else if (value == 'diarize') {
-                      await notifier.diarizeOnly(meeting, autoSummarizeAfter: false);
-                    } else if (value == 'resummarize') {
-                      await notifier.summarizeOnly(meeting);
-                    } else if (value == 'delete') {
-                      await notifier.deleteMeeting(meeting);
-                      if (context.mounted) Navigator.of(context).pop();
-                    }
-                  },
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(
-                      value: 'retranscribe',
-                      child: Text('Chạy lại tách chữ (tinyasr)'),
+                        overrideProfileId: _selectedProfileId,
+                      ),
                     ),
-                    PopupMenuItem(
-                      value: 'retranscribe_auto',
-                      child: Text('Tách chữ tự động đa ngôn ngữ (offline)'),
-                    ),
-                    PopupMenuItem(
-                      value: 'retranscribe_gemini',
-                      child: Text('Tách chữ bằng Gemini Audio (online)'),
-                    ),
-                    PopupMenuItem(
-                      value: 'diarize',
-                      child: Text('Phân tách người nói (sherpa-onnx)'),
-                    ),
-                    PopupMenuItem(
-                      value: 'resummarize',
-                      child: Text('Tạo lại tóm tắt AI'),
-                    ),
-                    PopupMenuItem(
-                      value: 'delete',
-                      child: Text('Xóa cuộc họp'),
+                    _MeetingChatTab(
+                      meeting: meeting,
+                      selectedProfileId: _selectedProfileId,
                     ),
                   ],
                 ),
-              ],
-              bottom: const TabBar(
-                tabs: [
-                  Tab(icon: Icon(Icons.summarize_outlined), text: 'Tóm tắt'),
-                  Tab(icon: Icon(Icons.record_voice_over_outlined), text: 'Bản ghi'),
-                  Tab(icon: Icon(Icons.chat_bubble_outline), text: 'Hỏi đáp AI'),
-                ],
               ),
-            ),
-            body: Column(
-              children: [
-                if (meeting.status == MeetingStatus.transcribing)
-                  _ProgressBarBanner(
-                    label:
-                        'Đang tách chữ trên thiết bị bằng tinyasr (${((progress ?? 0) * 100).toStringAsFixed(0)}%)...',
-                    value: progress,
-                  ),
-                if (meeting.status == MeetingStatus.diarizing)
-                  _ProgressBarBanner(
-                    label:
-                        'Đang phân tách người nói offline (${((progress ?? 0) * 100).toStringAsFixed(0)}%)...',
-                    value: progress,
-                  ),
-                if (meeting.status == MeetingStatus.summarizing)
-                  const _ProgressBarBanner(
-                    label: 'Đang gọi LLM tạo biên bản cuộc họp...',
-                    value: null,
-                  ),
-                if (meeting.errorMessage != null && meeting.errorMessage!.isNotEmpty)
-                  Container(
-                    width: double.infinity,
-                    color: Theme.of(context).colorScheme.errorContainer,
-                    padding: const EdgeInsets.all(12),
-                    child: Text(
-                      meeting.errorMessage!,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onErrorContainer,
-                      ),
-                    ),
-                  ),
-                Expanded(
-                  child: TabBarView(
-                    children: [
-                      _SummaryTab(
-                        meeting: meeting,
-                        onSummarize: () => notifier.summarizeOnly(meeting),
-                      ),
-                      _TranscriptTab(meeting: meeting),
-                      _MeetingChatTab(meeting: meeting),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+            ],
           ),
         );
       },
@@ -189,55 +268,87 @@ class _ProgressBarBanner extends StatelessWidget {
   }
 }
 
-class _SummaryTab extends StatelessWidget {
-  const _SummaryTab({required this.meeting, required this.onSummarize});
-  final Meeting meeting;
-  final VoidCallback onSummarize;
+class _ProviderPickerRow extends StatelessWidget {
+  const _ProviderPickerRow({
+    required this.activeProfiles,
+    required this.selectedProfileId,
+    required this.onChanged,
+  });
+
+  final List<LlmProviderProfile> activeProfiles;
+  final String? selectedProfileId;
+  final ValueChanged<String?> onChanged;
 
   @override
   Widget build(BuildContext context) {
-    if (meeting.summaryMarkdown.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                'Chưa có bản tóm tắt AI cho cuộc họp này.',
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 12),
-              FilledButton.icon(
-                onPressed: meeting.transcriptText.isEmpty ? null : onSummarize,
-                icon: const Icon(Icons.auto_awesome),
-                label: const Text('Tạo tóm tắt ngay'),
-              ),
-            ],
-          ),
-        ),
+    if (activeProfiles.isEmpty) {
+      return OutlinedButton.icon(
+        onPressed: () {
+          Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const SettingsScreen()),
+          );
+        },
+        icon: const Icon(Icons.key_outlined, size: 18),
+        label: const Text('Cài đặt API Key AI'),
       );
     }
 
-    return Markdown(
-      data: meeting.summaryMarkdown,
-      selectable: true,
-      padding: const EdgeInsets.all(16),
+    return DropdownButtonFormField<String?>(
+      key: ValueKey(selectedProfileId),
+      initialValue: selectedProfileId,
+      isExpanded: true,
+      decoration: const InputDecoration(
+        isDense: true,
+        contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        border: OutlineInputBorder(),
+        labelText: 'Model AI',
+      ),
+      items: [
+        DropdownMenuItem<String?>(
+          value: null,
+          child: Text(
+            'Tự động Fallback (${activeProfiles.length} provider)',
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        for (final p in activeProfiles)
+          DropdownMenuItem<String?>(
+            value: p.id,
+            child: Text(
+              '${p.name} • ${p.model}',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+      ],
+      onChanged: onChanged,
     );
   }
 }
 
-/// Shows speaker-attributed turns (tap any speaker chip to rename!) or plain transcript,
-/// plus a 1-tap button to download models & run offline speaker diarization.
-class _TranscriptTab extends ConsumerStatefulWidget {
-  const _TranscriptTab({required this.meeting});
+/// Tab 0 (Default): Displays the meeting transcript immediately as a clean chat/message thread
+/// (auto-segmented offline by pauses/paragraphs, or upgraded to voice-based speakers via sherpa-onnx),
+/// with an explicit "Tóm tắt bằng AI" button at the bottom.
+class _TranscriptMessageTab extends ConsumerStatefulWidget {
+  const _TranscriptMessageTab({
+    required this.meeting,
+    required this.activeProfiles,
+    required this.selectedProfileId,
+    required this.onProfileChanged,
+    required this.onTriggerSummarize,
+  });
+
   final Meeting meeting;
+  final List<LlmProviderProfile> activeProfiles;
+  final String? selectedProfileId;
+  final ValueChanged<String?> onProfileChanged;
+  final VoidCallback onTriggerSummarize;
 
   @override
-  ConsumerState<_TranscriptTab> createState() => _TranscriptTabState();
+  ConsumerState<_TranscriptMessageTab> createState() =>
+      _TranscriptMessageTabState();
 }
 
-class _TranscriptTabState extends ConsumerState<_TranscriptTab> {
+class _TranscriptMessageTabState extends ConsumerState<_TranscriptMessageTab> {
   static const _speakerColors = <Color>[
     Color(0xFF1A73E8),
     Color(0xFF0F9D58),
@@ -250,10 +361,13 @@ class _TranscriptTabState extends ConsumerState<_TranscriptTab> {
   bool _downloadingDiar = false;
   ModelDownloadProgress? _downloadProgress;
 
-  Color _colorForSpeaker(String speakerId) {
+  int _speakerIndex(String speakerId) {
     final m = RegExp(r'(\d+)$').firstMatch(speakerId);
-    final idx = m != null ? int.parse(m.group(1)!) : speakerId.hashCode.abs();
-    return _speakerColors[idx % _speakerColors.length];
+    return m != null ? int.parse(m.group(1)!) : speakerId.hashCode.abs();
+  }
+
+  Color _colorForSpeaker(String speakerId) {
+    return _speakerColors[_speakerIndex(speakerId) % _speakerColors.length];
   }
 
   Future<void> _downloadAndDiarize() async {
@@ -272,12 +386,13 @@ class _TranscriptTabState extends ConsumerState<_TranscriptTab> {
             SnackBar(content: Text('Lỗi tải model phân tách người nói: $e')),
           );
           setState(() => _downloadingDiar = false);
-          return;
         }
+        return;
       }
       if (mounted) setState(() => _downloadingDiar = false);
     }
 
+    if (!await mgr.isDiarizationReady()) return;
     await notifier.diarizeOnly(widget.meeting);
   }
 
@@ -348,186 +463,337 @@ class _TranscriptTabState extends ConsumerState<_TranscriptTab> {
     }
   }
 
+  Future<void> _showBubbleSpeakerSheet(
+    int turnIndex,
+    String currentSpeakerId,
+    List<String> allSpeakerIds,
+  ) async {
+    final m = widget.meeting;
+    final nextSpeakerIdx = allSpeakerIds.isEmpty
+        ? 0
+        : allSpeakerIds.map(_speakerIndex).reduce((a, b) => a > b ? a : b) + 1;
+    final newSpeakerId = 'speaker_$nextSpeakerIdx';
+
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Đoạn hội thoại #${turnIndex + 1} (${m.displaySpeakerName(currentSpeakerId)})',
+                style:
+                    const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Gán đoạn tin nhắn này cho người nói:',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final spk in allSpeakerIds)
+                    ChoiceChip(
+                      selected: spk == currentSpeakerId,
+                      avatar: CircleAvatar(
+                        backgroundColor: _colorForSpeaker(spk),
+                        radius: 8,
+                      ),
+                      label: Text(m.displaySpeakerName(spk)),
+                      onSelected: (_) async {
+                        Navigator.pop(ctx);
+                        await ref
+                            .read(meetingsProvider.notifier)
+                            .reassignTurnSpeaker(m, turnIndex, spk);
+                      },
+                    ),
+                  ActionChip(
+                    avatar: const Icon(Icons.person_add_alt_1, size: 16),
+                    label: Text('+ ${m.displaySpeakerName(newSpeakerId)}'),
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      await ref
+                          .read(meetingsProvider.notifier)
+                          .reassignTurnSpeaker(m, turnIndex, newSpeakerId);
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              const Divider(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.edit_outlined),
+                title: Text(
+                  'Đổi tên toàn bộ "${m.displaySpeakerName(currentSpeakerId)}"',
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _showRenameDialog(currentSpeakerId);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final m = widget.meeting;
 
-    if (m.transcriptText.isEmpty) {
+    if (m.transcriptText.isEmpty && m.words.isEmpty) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('Đã lưu ${m.chunkPaths.length} đoạn ghi âm WAV 16 kHz.'),
-            const SizedBox(height: 12),
-            FilledButton.icon(
-              onPressed: m.chunkPaths.isEmpty
-                  ? null
-                  : () => ref
-                      .read(meetingsProvider.notifier)
-                      .transcribeAndSummarize(m),
-              icon: const Icon(Icons.transcribe),
-              label: const Text('Tách chữ bằng tinyasr'),
-            ),
-          ],
-        ),
-      );
-    }
-
-    if (!m.hasDiarization) {
-      return ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Card(
-            color: Theme.of(context).colorScheme.secondaryContainer,
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Phân tách người nói (Offline)',
-                    style: TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 4),
-                  const Text(
-                    'Tự động tách Người nói 1, Người nói 2... để biết ai nói câu nào và ai nhận việc gì.',
-                    style: TextStyle(fontSize: 13),
-                  ),
-                  if (_downloadingDiar && _downloadProgress != null) ...[
-                    const SizedBox(height: 8),
-                    LinearProgressIndicator(value: _downloadProgress!.fraction),
-                    const SizedBox(height: 4),
-                    Text(
-                      _downloadProgress!.label,
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  FilledButton.tonalIcon(
-                    onPressed: (_downloadingDiar ||
-                            m.status == MeetingStatus.diarizing ||
-                            m.chunkPaths.isEmpty)
-                        ? null
-                        : _downloadAndDiarize,
-                    icon: const Icon(Icons.groups_outlined),
-                    label: Text(
-                      _downloadingDiar
-                          ? 'Đang tải model (~31 MB)...'
-                          : 'Chạy phân tách người nói',
-                    ),
-                  ),
-                ],
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('Đã lưu ${m.chunkPaths.length} đoạn ghi âm WAV 16 kHz.'),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: m.chunkPaths.isEmpty
+                    ? null
+                    : () => ref
+                        .read(meetingsProvider.notifier)
+                        .transcribeAndSummarize(m, autoSummarize: false),
+                icon: const Icon(Icons.transcribe),
+                label: const Text('Tách chữ bằng tinyasr'),
               ),
-            ),
+            ],
           ),
-          const SizedBox(height: 12),
-          SelectableText(
-            m.transcriptText,
-            style: const TextStyle(fontSize: 15, height: 1.6),
-          ),
-        ],
+        ),
       );
     }
 
     final turns = m.turns;
-    final uniqueSpeakers = turns.map((t) => t.speakerId).toSet().toList()..sort();
+    final uniqueSpeakers = turns.map((t) => t.speakerId).toSet().toList()
+      ..sort((a, b) => _speakerIndex(a).compareTo(_speakerIndex(b)));
 
     return Column(
       children: [
-        // Speaker legend bar (tap any chip to rename speaker globally)
+        // Top speaker bar + voice diarization upgrade chip
         Container(
           width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
           color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                const Text(
-                  'Chạm để đổi tên: ',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
-                ),
-                for (final spk in uniqueSpeakers) ...[
-                  const SizedBox(width: 6),
-                  ActionChip(
-                    avatar: CircleAvatar(
-                      backgroundColor: _colorForSpeaker(spk),
-                      radius: 8,
-                    ),
-                    label: Text(m.displaySpeakerName(spk)),
-                    onPressed: () => _showRenameDialog(spk),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    m.hasVoiceDiarization
+                        ? Icons.record_voice_over
+                        : Icons.chat_outlined,
+                    size: 16,
                   ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      m.hasVoiceDiarization
+                          ? 'Đã tách theo giọng nói (sherpa-onnx)'
+                          : 'Tách đoạn hội thoại local theo nhịp ngắt',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  if (!m.hasVoiceDiarization && m.chunkPaths.isNotEmpty)
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: (_downloadingDiar ||
+                              m.status == MeetingStatus.diarizing)
+                          ? null
+                          : _downloadAndDiarize,
+                      icon: const Icon(Icons.groups_outlined, size: 16),
+                      label: Text(
+                        _downloadingDiar ? 'Đang tải...' : 'Tách theo giọng',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
                 ],
+              ),
+              if (_downloadingDiar && _downloadProgress != null) ...[
+                const SizedBox(height: 4),
+                LinearProgressIndicator(value: _downloadProgress!.fraction),
+                Text(
+                  _downloadProgress!.label,
+                  style: const TextStyle(fontSize: 11),
+                ),
               ],
-            ),
+              const SizedBox(height: 4),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final spk in uniqueSpeakers) ...[
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ActionChip(
+                          visualDensity: VisualDensity.compact,
+                          avatar: CircleAvatar(
+                            backgroundColor: _colorForSpeaker(spk),
+                            radius: 7,
+                          ),
+                          label: Text(
+                            m.displaySpeakerName(spk),
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          onPressed: () => _showRenameDialog(spk),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
+
+        // Chat/Message bubble list
         Expanded(
-          child: ListView.separated(
-            padding: const EdgeInsets.all(14),
+          child: ListView.builder(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
             itemCount: turns.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 10),
             itemBuilder: (context, idx) {
               final turn = turns[idx];
+              final spkIdx = _speakerIndex(turn.speakerId);
               final color = _colorForSpeaker(turn.speakerId);
-              return Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: color.withValues(alpha: 0.35),
+              final alignRight = spkIdx % 2 == 1;
+
+              return Align(
+                alignment:
+                    alignRight ? Alignment.centerRight : Alignment.centerLeft,
+                child: Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  constraints: BoxConstraints(
+                    maxWidth: MediaQuery.of(context).size.width * 0.88,
                   ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        InkWell(
-                          onTap: () => _showRenameDialog(turn.speakerId),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 10,
-                                height: 10,
-                                decoration: BoxDecoration(
-                                  color: color,
-                                  shape: BoxShape.circle,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                m.displaySpeakerName(turn.speakerId),
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  color: color,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              Icon(Icons.edit_outlined, size: 14, color: color),
-                            ],
-                          ),
-                        ),
-                        const Spacer(),
-                        Text(
-                          _fmtSec(turn.start.round()),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Theme.of(context).colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.10),
+                    borderRadius: BorderRadius.only(
+                      topLeft: const Radius.circular(14),
+                      topRight: const Radius.circular(14),
+                      bottomLeft: Radius.circular(alignRight ? 14 : 4),
+                      bottomRight: Radius.circular(alignRight ? 4 : 14),
                     ),
-                    const SizedBox(height: 6),
-                    SelectableText(
-                      turn.text,
-                      style: const TextStyle(fontSize: 15, height: 1.5),
-                    ),
-                  ],
+                    border: Border.all(color: color.withValues(alpha: 0.30)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          InkWell(
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () => _showBubbleSpeakerSheet(
+                              idx,
+                              turn.speakerId,
+                              uniqueSpeakers,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                CircleAvatar(
+                                  radius: 8,
+                                  backgroundColor: color,
+                                  child: Text(
+                                    '${spkIdx + 1}',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  m.displaySpeakerName(turn.speakerId),
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 13,
+                                    color: color,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Icon(Icons.edit_outlined,
+                                    size: 13, color: color),
+                              ],
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            _fmtSec(turn.start.round()),
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      SelectableText(
+                        turn.text,
+                        style: const TextStyle(fontSize: 15, height: 1.5),
+                      ),
+                    ],
+                  ),
                 ),
               );
             },
+          ),
+        ),
+
+        // Sticky bottom bar: choose AI provider + 1-tap "Tóm tắt bằng AI" button
+        SafeArea(
+          top: false,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surface,
+              border: Border(
+                top: BorderSide(
+                  color: Theme.of(context).colorScheme.outlineVariant,
+                ),
+              ),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _ProviderPickerRow(
+                    activeProfiles: widget.activeProfiles,
+                    selectedProfileId: widget.selectedProfileId,
+                    onChanged: widget.onProfileChanged,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: (m.status == MeetingStatus.summarizing ||
+                          m.status == MeetingStatus.transcribing)
+                      ? null
+                      : widget.onTriggerSummarize,
+                  icon: const Icon(Icons.auto_awesome, size: 18),
+                  label: Text(
+                    m.summaryMarkdown.isEmpty ? 'Tóm tắt AI' : 'Tóm tắt lại',
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ],
@@ -541,10 +807,109 @@ class _TranscriptTabState extends ConsumerState<_TranscriptTab> {
   }
 }
 
-/// Multi-turn Q&A Chat grounded in the current meeting's transcript & summary.
-class _MeetingChatTab extends ConsumerStatefulWidget {
-  const _MeetingChatTab({required this.meeting});
+class _SummaryTab extends StatelessWidget {
+  const _SummaryTab({
+    required this.meeting,
+    required this.activeProfiles,
+    required this.selectedProfileId,
+    required this.onProfileChanged,
+    required this.onSummarize,
+  });
+
   final Meeting meeting;
+  final List<LlmProviderProfile> activeProfiles;
+  final String? selectedProfileId;
+  final ValueChanged<String?> onProfileChanged;
+  final VoidCallback onSummarize;
+
+  @override
+  Widget build(BuildContext context) {
+    if (meeting.summaryMarkdown.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Chưa tạo bản tóm tắt AI cho cuộc họp này.\nBạn có thể xem và chỉnh tên người nói ở tab Bản ghi trước khi tóm tắt.',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: 280,
+                child: _ProviderPickerRow(
+                  activeProfiles: activeProfiles,
+                  selectedProfileId: selectedProfileId,
+                  onChanged: onProfileChanged,
+                ),
+              ),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: (meeting.transcriptText.isEmpty &&
+                            meeting.words.isEmpty) ||
+                        meeting.status == MeetingStatus.summarizing
+                    ? null
+                    : onSummarize,
+                icon: const Icon(Icons.auto_awesome),
+                label: const Text('Tóm tắt bằng AI'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        if (meeting.summaryModelUsed.isNotEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            child: Row(
+              children: [
+                const Icon(Icons.auto_awesome, size: 15),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Tạo bởi: ${meeting.summaryModelUsed}',
+                    style: const TextStyle(fontSize: 12),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: meeting.status == MeetingStatus.summarizing
+                      ? null
+                      : onSummarize,
+                  child: const Text('Tóm tắt lại'),
+                ),
+              ],
+            ),
+          ),
+        Expanded(
+          child: Markdown(
+            data: meeting.summaryMarkdown,
+            selectable: true,
+            padding: const EdgeInsets.all(16),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _MeetingChatTab extends ConsumerStatefulWidget {
+  const _MeetingChatTab({
+    required this.meeting,
+    required this.selectedProfileId,
+  });
+
+  final Meeting meeting;
+  final String? selectedProfileId;
 
   @override
   ConsumerState<_MeetingChatTab> createState() => _MeetingChatTabState();
@@ -577,7 +942,11 @@ class _MeetingChatTabState extends ConsumerState<_MeetingChatTab> {
 
     final err = await ref
         .read(meetingChatProvider(widget.meeting.id).notifier)
-        .sendQuestion(widget.meeting, q);
+        .sendQuestion(
+          widget.meeting,
+          q,
+          overrideProfileId: widget.selectedProfileId,
+        );
 
     if (mounted) {
       setState(() => _sending = false);
@@ -601,7 +970,7 @@ class _MeetingChatTabState extends ConsumerState<_MeetingChatTab> {
   @override
   Widget build(BuildContext context) {
     final m = widget.meeting;
-    if (m.transcriptText.trim().isEmpty) {
+    if (m.transcriptText.trim().isEmpty && m.words.isEmpty) {
       return const Center(
         child: Padding(
           padding: EdgeInsets.all(24),
@@ -637,7 +1006,8 @@ class _MeetingChatTabState extends ConsumerState<_MeetingChatTab> {
                     const Text(
                       'Hỏi đáp mọi chi tiết trong cuộc họp',
                       textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                      style:
+                          TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
                     ),
                     const SizedBox(height: 6),
                     Text(
@@ -699,7 +1069,8 @@ class _MeetingChatTabState extends ConsumerState<_MeetingChatTab> {
                                 SizedBox(
                                   width: 18,
                                   height: 18,
-                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                  child:
+                                      CircularProgressIndicator(strokeWidth: 2),
                                 ),
                                 SizedBox(width: 10),
                                 Text('AI đang đọc lại cuộc họp...'),
@@ -733,7 +1104,8 @@ class _MeetingChatTabState extends ConsumerState<_MeetingChatTab> {
                                     ),
                                   )
                                 : Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
                                       MarkdownBody(
                                         data: msg.content,
@@ -743,7 +1115,8 @@ class _MeetingChatTabState extends ConsumerState<_MeetingChatTab> {
                                         alignment: Alignment.centerRight,
                                         child: IconButton(
                                           visualDensity: VisualDensity.compact,
-                                          icon: const Icon(Icons.copy, size: 16),
+                                          icon:
+                                              const Icon(Icons.copy, size: 16),
                                           tooltip: 'Sao chép câu trả lời',
                                           onPressed: () {
                                             Clipboard.setData(
