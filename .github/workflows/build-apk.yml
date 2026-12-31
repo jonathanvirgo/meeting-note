@@ -312,16 +312,27 @@ jobs:
           mkdir -p release_assets
           cp "${APK_PATH}" "release_assets/${APK_NAME}"
 
-          # Verify APK signing certificate using Android SDK build-tools apksigner
-          APKSIGNER="$(ls "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/"*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -n "${APKSIGNER}" ]]; then
-            "${APKSIGNER}" verify --print-certs "release_assets/${APK_NAME}"
+          # Verify APK signing certificate & extract the REAL embedded versionCode
+          # (Note: Flutter --split-per-abi adds +2000 to versionCode for arm64-v8a, e.g. 6 -> 2006)
+          BUILD_TOOLS_DIR="$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "${BUILD_TOOLS_DIR}" && -x "${BUILD_TOOLS_DIR}/apksigner" ]]; then
+            "${BUILD_TOOLS_DIR}/apksigner" verify --print-certs "release_assets/${APK_NAME}"
           fi
+
+          RAW_BNUM="${{ steps.ver.outputs.build_number }}"
+          APK_VERSION_CODE=""
+          if [[ -n "${BUILD_TOOLS_DIR}" && -x "${BUILD_TOOLS_DIR}/aapt2" ]]; then
+            APK_VERSION_CODE="$("${BUILD_TOOLS_DIR}/aapt2" dump badging "release_assets/${APK_NAME}" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1 || true)"
+          fi
+          if [[ -z "${APK_VERSION_CODE}" ]]; then
+            APK_VERSION_CODE="$((2000 + RAW_BNUM))"
+          fi
+          echo "Real APK versionCode: ${APK_VERSION_CODE} (run_number=${RAW_BNUM})"
 
           export SHA256="$(sha256sum "release_assets/${APK_NAME}" | awk '{print $1}')"
           export TAG="${{ steps.ver.outputs.tag_name }}"
           export VER="${{ steps.ver.outputs.version_name }}"
-          export BNUM="${{ steps.ver.outputs.build_number }}"
+          export BNUM="${APK_VERSION_CODE}"
           export REPO="${{ github.repository }}"
           export APK_NAME
           export COMMIT_MSG="$(git log -1 --pretty=%B)"
