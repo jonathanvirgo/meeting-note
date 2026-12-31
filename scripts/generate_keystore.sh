@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Generates a permanent Android Release Keystore so every APK built on GitHub Actions
-# shares the exact same signing key and can update IN-PLACE without uninstalling or losing data.
+# Generates a permanent Android Release Keystore (PKCS12) so every APK built on GitHub Actions
+# shares the exact same signing certificate and can update IN-PLACE without uninstalling or losing data.
+# Works with either `keytool` (JDK) or `openssl` (no Java required locally).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KEY_DIR="${ROOT_DIR}/.keystore"
 KEYSTORE_PATH="${KEY_DIR}/upload-keystore.jks"
 KEY_ALIAS="${ANDROID_KEY_ALIAS:-meeting_note_upload}"
-
-if ! command -v keytool >/dev/null 2>&1; then
-  echo "Error: 'keytool' not found. Install OpenJDK (e.g. sudo apt install openjdk-17-jre-headless)." >&2
-  exit 1
-fi
 
 mkdir -p "${KEY_DIR}"
 
@@ -36,16 +32,38 @@ if [[ "${STORE_PASS}" != "${STORE_PASS_CONFIRM}" ]]; then
   exit 1
 fi
 
-keytool -genkeypair -v \
-  -keystore "${KEYSTORE_PATH}" \
-  -storetype PKCS12 \
-  -keyalg RSA \
-  -keysize 2048 \
-  -validity 10000 \
-  -alias "${KEY_ALIAS}" \
-  -storepass "${STORE_PASS}" \
-  -keypass "${STORE_PASS}" \
-  -dname "CN=Meeting Note AI, OU=Mobile, O=SpeechText, L=Ho Chi Minh, S=HCM, C=VN"
+if command -v keytool >/dev/null 2>&1; then
+  keytool -genkeypair -v \
+    -keystore "${KEYSTORE_PATH}" \
+    -storetype PKCS12 \
+    -keyalg RSA \
+    -keysize 2048 \
+    -validity 10000 \
+    -alias "${KEY_ALIAS}" \
+    -storepass "${STORE_PASS}" \
+    -keypass "${STORE_PASS}" \
+    -dname "CN=Meeting Note AI, OU=Mobile, O=SpeechText, L=Ho Chi Minh, S=HCM, C=VN"
+elif command -v openssl >/dev/null 2>&1; then
+  TMP_KEY="$(mktemp)"
+  TMP_CERT="$(mktemp)"
+  trap 'rm -f "${TMP_KEY}" "${TMP_CERT}"' EXIT
+
+  openssl req -x509 -newkey rsa:2048 -sha256 -days 10000 -nodes \
+    -keyout "${TMP_KEY}" \
+    -out "${TMP_CERT}" \
+    -subj "/CN=Meeting Note AI/OU=Mobile/O=SpeechText/L=Ho Chi Minh/ST=HCM/C=VN" \
+    2>/dev/null
+
+  openssl pkcs12 -export \
+    -in "${TMP_CERT}" \
+    -inkey "${TMP_KEY}" \
+    -name "${KEY_ALIAS}" \
+    -out "${KEYSTORE_PATH}" \
+    -passout "pass:${STORE_PASS}"
+else
+  echo "Error: Cần cài đặt 'keytool' hoặc 'openssl' để tạo keystore." >&2
+  exit 1
+fi
 
 B64_OUT="${KEY_DIR}/keystore_base64.txt"
 base64 -w 0 "${KEYSTORE_PATH}" > "${B64_OUT}" 2>/dev/null || base64 "${KEYSTORE_PATH}" | tr -d '\n' > "${B64_OUT}"
