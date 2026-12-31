@@ -143,7 +143,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     });
     try {
       final svc = ref.read(appUpdateServiceProvider);
-      final res = await svc.checkForUpdates();
+      final res = await svc.checkForUpdates(rethrowErrors: true);
       if (!mounted) return;
       setState(() => _versionInfo = res.currentVersion);
       if (res.hasApkUpdate) {

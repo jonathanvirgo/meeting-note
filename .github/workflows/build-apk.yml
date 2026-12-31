@@ -361,12 +361,21 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release automatically (enables 1-tap In-App Update)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.ver.outputs.tag_name }}
-          name: Meeting Note AI v${{ steps.ver.outputs.version_name }} (build ${{ steps.ver.outputs.build_number }})
-          make_latest: true
-          files: |
-            release_assets/app-arm64-v8a-release.apk
-            release_assets/update.json
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag_name }}"
+          TITLE="Meeting Note AI v${{ steps.ver.outputs.version_name }} (build ${{ steps.ver.outputs.build_number }})"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              release_assets/app-arm64-v8a-release.apk \
+              release_assets/update.json \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              release_assets/app-arm64-v8a-release.apk \
+              release_assets/update.json \
+              --title "${TITLE}" \
+              --generate-notes \
+              --latest
+          fi

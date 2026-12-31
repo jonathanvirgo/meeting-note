@@ -136,7 +136,10 @@ class AppUpdateService {
   }
 
   /// Checks both Layer 2 (Shorebird Dart OTA) and Layer 1 (GitHub Releases full APK).
-  Future<UpdateCheckResult> checkForUpdates({bool downloadOtaPatch = true}) async {
+  Future<UpdateCheckResult> checkForUpdates({
+    bool downloadOtaPatch = true,
+    bool rethrowErrors = false,
+  }) async {
     final current = await getCurrentVersion();
     var otaRestart = false;
     var otaDownloaded = false;
@@ -160,7 +163,7 @@ class AppUpdateService {
     // Layer 1: GitHub Releases APK check (Android only)
     AppUpdateInfo? apkUpdate;
     if (Platform.isAndroid) {
-      final remote = await fetchLatestGitHubUpdate();
+      final remote = await fetchLatestGitHubUpdate(rethrowErrors: rethrowErrors);
       if (remote != null &&
           remote.downloadUrl.isNotEmpty &&
           isNewerBuild(
@@ -181,7 +184,9 @@ class AppUpdateService {
     );
   }
 
-  Future<AppUpdateInfo?> fetchLatestGitHubUpdate() async {
+  Future<AppUpdateInfo?> fetchLatestGitHubUpdate({
+    bool rethrowErrors = false,
+  }) async {
     final client = _httpClient ?? http.Client();
     final shouldClose = _httpClient == null;
     try {
@@ -191,7 +196,7 @@ class AppUpdateService {
       );
       final directResp = await client
           .get(directUri, headers: {'Accept': 'application/json'})
-          .timeout(const Duration(seconds: 12));
+          .timeout(const Duration(seconds: 25));
       if (directResp.statusCode == 200) {
         final map = jsonDecode(directResp.body) as Map<String, dynamic>;
         return AppUpdateInfo.fromUpdateJson(map);
@@ -204,8 +209,13 @@ class AppUpdateService {
       final apiResp = await client.get(
         apiUri,
         headers: {'Accept': 'application/vnd.github+json'},
-      ).timeout(const Duration(seconds: 12));
-      if (apiResp.statusCode != 200) return null;
+      ).timeout(const Duration(seconds: 25));
+      if (apiResp.statusCode != 200) {
+        if (rethrowErrors) {
+          throw HttpException('GitHub trả về HTTP ${apiResp.statusCode}');
+        }
+        return null;
+      }
 
       final data = jsonDecode(apiResp.body) as Map<String, dynamic>;
       final tag = (data['tag_name'] as String?) ?? '';
@@ -235,6 +245,7 @@ class AppUpdateService {
         tagName: tag,
       );
     } catch (_) {
+      if (rethrowErrors) rethrow;
       return null;
     } finally {
       if (shouldClose) client.close();
