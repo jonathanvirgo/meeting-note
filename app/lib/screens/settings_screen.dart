@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/meeting.dart';
 import '../providers/meeting_providers.dart';
+import '../services/app_update_service.dart';
 import '../services/model_manager_service.dart';
+import '../widgets/update_dialog.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
@@ -27,11 +29,55 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   ModelDownloadProgress? _diarProgress;
   String? _downloadingLangCode;
   ModelDownloadProgress? _langProgress;
+  AppVersionInfo? _versionInfo;
+  bool _checkingUpdate = false;
+  String? _updateStatusMsg;
 
   @override
   void initState() {
     super.initState();
     _refreshModels();
+    _loadVersion();
+  }
+
+  Future<void> _loadVersion() async {
+    try {
+      final info = await ref.read(appUpdateServiceProvider).getCurrentVersion();
+      if (mounted) setState(() => _versionInfo = info);
+    } catch (_) {}
+  }
+
+  Future<void> _checkUpdateManually() async {
+    setState(() {
+      _checkingUpdate = true;
+      _updateStatusMsg = null;
+    });
+    try {
+      final svc = ref.read(appUpdateServiceProvider);
+      final res = await svc.checkForUpdates();
+      if (!mounted) return;
+      setState(() => _versionInfo = res.currentVersion);
+      if (res.hasApkUpdate) {
+        await showInAppUpdateDialog(
+          context,
+          updateService: svc,
+          info: res.apkUpdate!,
+        );
+      } else if (res.otaRestartRequired) {
+        setState(() {
+          _updateStatusMsg =
+              'Đã tải bản vá OTA mới! Đóng và mở lại ứng dụng để áp dụng.';
+        });
+      } else {
+        setState(() {
+          _updateStatusMsg = 'Bạn đang dùng phiên bản mới nhất.';
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => _updateStatusMsg = 'Lỗi kiểm tra cập nhật: $e');
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
   }
 
   Future<void> _refreshModels() async {
@@ -285,6 +331,28 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 label: const Padding(
                   padding: EdgeInsets.symmetric(vertical: 12),
                   child: Text('Lưu cài đặt'),
+                ),
+              ),
+              const SizedBox(height: 24),
+              const Text(
+                'Phiên bản & Cập nhật ứng dụng',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.system_update_alt_outlined),
+                  title: Text(_versionInfo?.displayLabel ?? 'Đang đọc phiên bản...'),
+                  subtitle: Text(
+                    _updateStatusMsg ??
+                        (_versionInfo?.shorebirdAvailable == true
+                            ? 'OTA Shorebird đang bật + In-App Updater qua GitHub Releases'
+                            : 'In-App Updater qua GitHub Releases (cập nhật đè không mất dữ liệu)'),
+                  ),
+                  trailing: TextButton(
+                    onPressed: _checkingUpdate ? null : _checkUpdateManually,
+                    child: Text(_checkingUpdate ? 'Đang kiểm...' : 'Kiểm tra'),
+                  ),
                 ),
               ),
             ],

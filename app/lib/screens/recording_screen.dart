@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/meeting.dart';
@@ -23,12 +25,15 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
   final _bookmarks = <MeetingBookmark>[];
 
   StreamSubscription<RecorderEvent>? _sub;
+  Timer? _watchdogTimer;
   String? _meetingId;
   String? _audioDir;
   String _languageMode = 'vi';
   bool _isRecording = false;
   bool _isPaused = false;
+  bool _isStopping = false;
   int _elapsedSeconds = 0;
+  int _totalBytes = 0;
   double _amplitude = 0.0;
   List<String> _chunks = const [];
   String? _error;
@@ -42,6 +47,7 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
 
   @override
   void dispose() {
+    _watchdogTimer?.cancel();
     _sub?.cancel();
     _titleController.dispose();
     _participantsController.dispose();
@@ -50,40 +56,92 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
   }
 
   Future<void> _startRecording() async {
+    setState(() => _error = null);
+
     final recorder = ref.read(recorderServiceProvider);
-    final granted = await recorder.requestPermissions();
-    if (!granted) {
-      setState(() => _error = 'Cần cấp quyền Micro để ghi âm cuộc họp.');
+    final permErr = await recorder.requestPermissions();
+    if (permErr != null) {
+      setState(() => _error = permErr);
       return;
     }
 
     final id = const Uuid().v4();
     final dir = await ref.read(meetingsProvider.notifier).createAudioDir(id);
 
-    _sub?.cancel();
-    _sub = recorder.events.listen((ev) {
-      if (!mounted) return;
-      setState(() {
-        _isRecording = ev.isRunning;
-        _isPaused = ev.isPaused;
-        _elapsedSeconds = ev.elapsedSeconds;
-        _amplitude = ev.amplitude;
-        _chunks = ev.chunks;
-        if (ev.type == 'error') _error = ev.message;
-      });
-    });
+    await _sub?.cancel();
+    _sub = recorder.events.listen(
+      (ev) {
+        if (!mounted) return;
+        setState(() {
+          _isRecording = ev.isRunning;
+          _isPaused = ev.isPaused;
+          _elapsedSeconds = ev.elapsedSeconds;
+          _totalBytes = ev.totalBytes;
+          _amplitude = ev.amplitude;
+          _chunks = ev.chunks;
+          if (ev.type == 'error' && ev.message != null) {
+            _error = ev.message;
+          }
+        });
+      },
+      onError: (Object err) {
+        if (!mounted) return;
+        setState(() {
+          _isRecording = false;
+          _error = 'Lỗi luồng sự kiện ghi âm: $err';
+        });
+      },
+    );
 
     try {
-      await recorder.start(dir);
       setState(() {
         _meetingId = id;
         _audioDir = dir;
+        _elapsedSeconds = 0;
+        _totalBytes = 0;
+        _chunks = const [];
         _isRecording = true;
         _isPaused = false;
-        _error = null;
+      });
+      await recorder.start(dir);
+
+      // Watchdog: verify after 2s that native AudioRecord is actually receiving bytes
+      _watchdogTimer?.cancel();
+      _watchdogTimer = Timer(const Duration(seconds: 2), () async {
+        if (!mounted || !_isRecording || _isPaused) return;
+        try {
+          final st = await recorder.status();
+          if (!mounted) return;
+          if (st.message != null && st.message!.isNotEmpty) {
+            setState(() {
+              _isRecording = st.isRunning;
+              _error = st.message;
+            });
+          } else if (!st.isRunning) {
+            setState(() {
+              _isRecording = false;
+              _error =
+                  'Dịch vụ ghi âm nền không chạy được. Hãy kiểm tra quyền Micro và tắt tối ưu pin cho ứng dụng.';
+            });
+          } else if (st.totalBytes == 0 && _totalBytes == 0) {
+            setState(() {
+              _error =
+                  'Chưa nhận được tín hiệu âm thanh từ micro (0 byte). Có thể ứng dụng khác đang dùng micro.';
+            });
+          }
+        } catch (e) {
+          if (mounted) {
+            setState(() => _error = 'Không kiểm tra được trạng thái ghi âm: $e');
+          }
+        }
       });
     } catch (e) {
-      setState(() => _error = 'Không thể bắt đầu ghi âm: $e');
+      if (mounted) {
+        setState(() {
+          _isRecording = false;
+          _error = 'Không thể bắt đầu ghi âm: $e';
+        });
+      }
     }
   }
 
@@ -127,51 +185,95 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
   }
 
   Future<void> _stopAndProcess() async {
-    final recorder = ref.read(recorderServiceProvider);
-    final finalChunks = await recorder.stop();
-    await _sub?.cancel();
+    if (_isStopping) return;
+    setState(() => _isStopping = true);
+    _watchdogTimer?.cancel();
 
-    final chunks = finalChunks.isNotEmpty ? finalChunks : _chunks;
-    final meeting = Meeting(
-      id: _meetingId ?? const Uuid().v4(),
-      title: _titleController.text.trim().isEmpty
-          ? 'Cuộc họp không tiêu đề'
-          : _titleController.text.trim(),
-      createdAt: DateTime.now(),
-      participants: _participantsController.text.trim(),
-      contextNotes: _contextController.text.trim(),
-      languageMode: _languageMode,
-      durationSeconds: _elapsedSeconds,
-      status: MeetingStatus.recorded,
-      audioDir: _audioDir ?? '',
-      chunkPaths: chunks,
-      bookmarks: List.unmodifiable(_bookmarks),
-    );
+    try {
+      final recorder = ref.read(recorderServiceProvider);
+      final finalChunks = await recorder.stop();
+      await _sub?.cancel();
 
-    final notifier = ref.read(meetingsProvider.notifier);
-    await notifier.saveMeeting(meeting);
+      // Merge returned chunks + any finalized .wav files on disk in _audioDir
+      final chunkSet = <String>{...finalChunks, ..._chunks};
+      if (_audioDir != null && _audioDir!.isNotEmpty) {
+        final dir = Directory(_audioDir!);
+        if (await dir.exists()) {
+          final files = dir
+              .listSync()
+              .whereType<File>()
+              .where((f) => f.path.endsWith('.wav') && f.lengthSync() > 44)
+              .toList()
+            ..sort((a, b) => a.path.compareTo(b.path));
+          for (final f in files) {
+            chunkSet.add(f.path);
+          }
+        }
+      }
+      final chunks = chunkSet.toList()..sort();
 
-    // Kick off on-device tinyasr transcription + LLM summary asynchronously
-    if (chunks.isNotEmpty) {
+      if (chunks.isEmpty) {
+        if (mounted) {
+          setState(() {
+            _isRecording = false;
+            _isStopping = false;
+            _error ??=
+                'Không lưu được đoạn ghi âm nào (0 file WAV). Hãy kiểm tra quyền Micro hoặc thử ghi âm dài hơn 2 giây.';
+          });
+        }
+        return;
+      }
+
+      final meeting = Meeting(
+        id: _meetingId ?? const Uuid().v4(),
+        title: _titleController.text.trim().isEmpty
+            ? 'Cuộc họp không tiêu đề'
+            : _titleController.text.trim(),
+        createdAt: DateTime.now(),
+        participants: _participantsController.text.trim(),
+        contextNotes: _contextController.text.trim(),
+        languageMode: _languageMode,
+        durationSeconds: _elapsedSeconds > 0 ? _elapsedSeconds : 1,
+        status: MeetingStatus.recorded,
+        audioDir: _audioDir ?? '',
+        chunkPaths: chunks,
+        bookmarks: List.unmodifiable(_bookmarks),
+      );
+
+      final notifier = ref.read(meetingsProvider.notifier);
+      await notifier.saveMeeting(meeting);
+
+      // Kick off on-device tinyasr transcription + LLM summary asynchronously
       // ignore: unawaited_futures
       notifier.transcribeAndSummarize(meeting);
-    }
 
-    if (mounted) {
-      Navigator.of(context).pop(meeting.id);
+      if (mounted) {
+        Navigator.of(context).pop(meeting.id);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isStopping = false;
+          _isRecording = false;
+          _error = 'Lỗi khi kết thúc ghi âm: $e';
+        });
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final kbLabel = _totalBytes >= 1024 * 1024
+        ? '${(_totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+        : '${(_totalBytes / 1024).toStringAsFixed(0)} KB';
 
     return PopScope(
-      canPop: !_isRecording,
+      canPop: !_isRecording && !_isStopping,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Ghi âm cuộc họp'),
-          automaticallyImplyLeading: !_isRecording,
+          automaticallyImplyLeading: !_isRecording && !_isStopping,
         ),
         body: ListView(
           padding: const EdgeInsets.all(16),
@@ -196,17 +298,19 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
                       child: LinearProgressIndicator(
                         minHeight: 10,
                         value: _isRecording && !_isPaused
-                            ? (_amplitude * 3.0).clamp(0.05, 1.0)
+                            ? (_amplitude * 4.0).clamp(0.05, 1.0)
                             : 0.0,
                       ),
                     ),
                     const SizedBox(height: 12),
                     Text(
-                      _isRecording
-                          ? (_isPaused
-                              ? 'Đang tạm dừng'
-                              : 'Đang ghi nền (${_chunks.length} đoạn đã lưu) — Bạn có thể tắt màn hình')
-                          : 'Sẵn sàng ghi âm 16 kHz mono (lưu từng đoạn 60 giây)',
+                      _isStopping
+                          ? 'Đang đóng gói file ghi âm...'
+                          : _isRecording
+                              ? (_isPaused
+                                  ? 'Đang tạm dừng ($kbLabel đã thu)'
+                                  : 'Đang ghi nền • $kbLabel (${_chunks.length} đoạn đã đóng) — Có thể tắt màn hình')
+                              : 'Sẵn sàng ghi âm 16 kHz mono (lưu cuốn chiếu 60 giây/đoạn)',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: colorScheme.onSurfaceVariant),
                     ),
@@ -216,7 +320,29 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
             ),
             if (_error != null) ...[
               const SizedBox(height: 12),
-              Text(_error!, style: TextStyle(color: colorScheme.error)),
+              Card(
+                color: colorScheme.errorContainer,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _error!,
+                        style: TextStyle(color: colorScheme.onErrorContainer),
+                      ),
+                      if (_error!.contains('Cài đặt')) ...[
+                        const SizedBox(height: 8),
+                        TextButton.icon(
+                          onPressed: openAppSettings,
+                          icon: const Icon(Icons.settings),
+                          label: const Text('Mở Cài đặt ứng dụng'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
             ],
             const SizedBox(height: 16),
             TextField(
@@ -304,7 +430,7 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
             const SizedBox(height: 24),
             if (!_isRecording)
               FilledButton.icon(
-                onPressed: _startRecording,
+                onPressed: _isStopping ? null : _startRecording,
                 icon: const Icon(Icons.mic),
                 label: const Padding(
                   padding: EdgeInsets.symmetric(vertical: 12),
@@ -316,14 +442,14 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
                 children: [
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: _togglePause,
+                      onPressed: _isStopping ? null : _togglePause,
                       icon: Icon(_isPaused ? Icons.play_arrow : Icons.pause),
                       label: Text(_isPaused ? 'Tiếp tục' : 'Tạm dừng'),
                     ),
                   ),
                   const SizedBox(width: 8),
                   IconButton.filledTonal(
-                    onPressed: _addBookmark,
+                    onPressed: _isStopping ? null : _addBookmark,
                     tooltip: 'Đánh dấu ý quan trọng',
                     icon: const Icon(Icons.bookmark_add_outlined),
                   ),
@@ -334,9 +460,18 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
                         backgroundColor: colorScheme.error,
                         foregroundColor: colorScheme.onError,
                       ),
-                      onPressed: _stopAndProcess,
-                      icon: const Icon(Icons.stop),
-                      label: const Text('Kết thúc'),
+                      onPressed: _isStopping ? null : _stopAndProcess,
+                      icon: _isStopping
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.stop),
+                      label: Text(_isStopping ? 'Đang lưu...' : 'Kết thúc'),
                     ),
                   ),
                 ],

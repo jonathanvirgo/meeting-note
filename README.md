@@ -38,12 +38,17 @@ speech-text/
   "Cuộc họp triển khai Flutter"
 ```
 
-## 2. Build file `.apk` tự động qua GitHub Actions (Không cần cài Flutter/Android NDK)
+## 2. Build & Cập nhật phiên bản tự động (Không phải gỡ/cài lại APK)
 
-1. Push toàn bộ dự án lên GitHub repository của bạn (public hoặc private).
-2. Vào tab **Actions → Build Android APK** (tự động chạy khi push nhánh `main`/`master`, hoặc bấm **Run workflow** thủ công).
-3. Khi chạy xong (~5–8 phút lần đầu), mở mục **Artifacts → `meeting-note-ai-apks`** để tải `app-arm64-v8a-release.apk` cài trực tiếp lên điện thoại Android!
-   * Nếu muốn tạo bản phát hành chính thức: `git tag v0.2.0 && git push origin v0.2.0` → APK tự động được đính kèm vào **GitHub Releases**.
+Dự án tích hợp **cơ chế cập nhật 2 lớp** trong [.github/workflows/build-apk.yml](.github/workflows/build-apk.yml):
+
+1. **Lớp 1 — Ký Release Keystore cố định + In-App Self-Updater qua GitHub Releases** *(cho mọi thay đổi Native/Rust/Dart)*:
+   * Chạy 1 lần `./scripts/generate_keystore.sh` để tạo `upload-keystore.jks` và thêm 4 biến vào **GitHub Repo → Settings → Secrets and variables → Actions**: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.
+   * Mỗi lần push lên `main`, GitHub Actions tự tăng `buildNumber`, ký APK bằng keystore cố định, kiểm tra chữ ký bằng `apksigner`, tạo `update.json` (kèm SHA-256) và đăng **GitHub Release**.
+   * Trên điện thoại, mở app (hoặc vào **Cài đặt → Kiểm tra cập nhật**) sẽ hiện nút **Cập nhật ngay** — tải trực tiếp trong app và **cập nhật đè giữ nguyên 100% cuộc họp, model offline và API Key**.
+2. **Lớp 2 — Shorebird OTA Code Push** *(tùy chọn — cập nhật ngầm Dart/UI không cần cài APK)*:
+   * Tạo tài khoản miễn phí tại [console.shorebird.dev](https://console.shorebird.dev) (5.000 lượt patch/tháng miễn phí), điền `app_id` vào `app/shorebird.yaml` và thêm secret `SHOREBIRD_TOKEN` (từ `shorebird login:ci`).
+   * Từ đó, khi push chỉ sửa `app/lib/**`, CI tự chạy `shorebird patch android` trong ~1–2 phút và app tự tải bản vá ngầm ở lần mở tiếp theo!
 
 ## 3. Chạy local trên máy cá nhân (nếu đã cài Flutter SDK)
 

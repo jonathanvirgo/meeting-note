@@ -4,7 +4,9 @@ import 'package:intl/intl.dart';
 
 import '../models/meeting.dart';
 import '../providers/meeting_providers.dart';
+import '../services/app_update_service.dart';
 import '../services/model_manager_service.dart';
+import '../widgets/update_dialog.dart';
 import 'meeting_detail_screen.dart';
 import 'recording_screen.dart';
 import 'settings_screen.dart';
@@ -21,11 +23,29 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   bool _downloading = false;
   ModelDownloadProgress? _downloadProgress;
   String? _downloadError;
+  AppUpdateInfo? _pendingApkUpdate;
+  bool _otaRestartRequired = false;
 
   @override
   void initState() {
     super.initState();
     _checkModel();
+    _checkUpdatesSilently();
+  }
+
+  Future<void> _checkUpdatesSilently() async {
+    try {
+      final res = await ref.read(appUpdateServiceProvider).checkForUpdates();
+      if (!mounted) return;
+      if (res.otaRestartRequired || res.hasApkUpdate) {
+        setState(() {
+          _otaRestartRequired = res.otaRestartRequired;
+          _pendingApkUpdate = res.apkUpdate;
+        });
+      }
+    } catch (_) {
+      // Never disturb launch if offline
+    }
   }
 
   Future<void> _checkModel() async {
@@ -80,6 +100,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ),
       body: Column(
         children: [
+          if (_otaRestartRequired) _buildOtaBanner(context),
+          if (_pendingApkUpdate != null) _buildApkUpdateBanner(context),
           if (!_modelReady) _buildModelBanner(context),
           Expanded(
             child: meetingsAsync.when(
@@ -164,6 +186,49 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         icon: const Icon(Icons.fiber_manual_record),
         label: const Text('Ghi âm cuộc họp'),
       ),
+    );
+  }
+
+  Widget _buildOtaBanner(BuildContext context) {
+    return MaterialBanner(
+      backgroundColor: Theme.of(context).colorScheme.tertiaryContainer,
+      leading: const Icon(Icons.auto_awesome),
+      content: const Text(
+        'Đã tải bản vá OTA mới — Đóng và mở lại ứng dụng để áp dụng ngay (không cần cài APK).',
+        style: TextStyle(fontSize: 13),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => setState(() => _otaRestartRequired = false),
+          child: const Text('Đã hiểu'),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildApkUpdateBanner(BuildContext context) {
+    final info = _pendingApkUpdate!;
+    return MaterialBanner(
+      backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+      leading: const Icon(Icons.system_update_outlined),
+      content: Text(
+        'Có phiên bản mới v${info.versionName} (build ${info.buildNumber}) — Cập nhật trực tiếp không mất dữ liệu.',
+        style: const TextStyle(fontWeight: FontWeight.w500, fontSize: 13),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => setState(() => _pendingApkUpdate = null),
+          child: const Text('Để sau'),
+        ),
+        FilledButton.tonal(
+          onPressed: () => showInAppUpdateDialog(
+            context,
+            updateService: ref.read(appUpdateServiceProvider),
+            info: info,
+          ),
+          child: const Text('Cập nhật'),
+        ),
+      ],
     );
   }
 

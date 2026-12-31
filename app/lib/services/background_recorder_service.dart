@@ -10,6 +10,7 @@ class RecorderEvent {
     required this.isRunning,
     required this.isPaused,
     required this.elapsedSeconds,
+    required this.totalBytes,
     required this.amplitude,
     required this.chunks,
     this.message,
@@ -21,6 +22,7 @@ class RecorderEvent {
       isRunning: (map['isRunning'] as bool?) ?? false,
       isPaused: (map['isPaused'] as bool?) ?? false,
       elapsedSeconds: (map['elapsedSeconds'] as num?)?.toInt() ?? 0,
+      totalBytes: (map['totalBytes'] as num?)?.toInt() ?? 0,
       amplitude: (map['amplitude'] as num?)?.toDouble() ?? 0.0,
       chunks: ((map['chunks'] as List?) ?? const []).cast<String>(),
       message: map['message'] as String?,
@@ -31,6 +33,7 @@ class RecorderEvent {
   final bool isRunning;
   final bool isPaused;
   final int elapsedSeconds;
+  final int totalBytes;
   final double amplitude;
   final List<String> chunks;
   final String? message;
@@ -52,14 +55,23 @@ class BackgroundRecorderService {
     return _eventStream!;
   }
 
-  Future<bool> requestPermissions() async {
-    final mic = await Permission.microphone.request();
-    if (!mic.isGranted) return false;
+  /// Returns null if granted, or a human-readable error message explaining why not.
+  Future<String?> requestPermissions() async {
+    var mic = await Permission.microphone.status;
+    if (!mic.isGranted) {
+      mic = await Permission.microphone.request();
+    }
+    if (mic.isPermanentlyDenied) {
+      return 'Quyền Micro đang bị từ chối vĩnh viễn. Hãy mở Cài đặt của điện thoại → Ứng dụng → Meeting Note AI → Cấp quyền Micro.';
+    }
+    if (!mic.isGranted) {
+      return 'Cần cấp quyền Micro để ghi âm cuộc họp (trạng thái: ${mic.name}).';
+    }
     if (Platform.isAndroid) {
       // Required on Android 13+ so the foreground recording notification is visible
       await Permission.notification.request();
     }
-    return true;
+    return null;
   }
 
   Future<void> start(String outputDir) async {

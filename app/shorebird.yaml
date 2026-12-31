@@ -1,0 +1,13 @@
+# Shorebird OTA Code Push configuration (Layer 2 — silent Dart/UI updates without APK reinstall).
+#
+# How to activate Layer 2:
+#   1. Create a free account at https://console.shorebird.dev (5,000 patch installs/month free)
+#   2. Create a new app on Shorebird Console (or run `shorebird init` locally inside `app/`)
+#   3. Replace YOUR_SHOREBIRD_APP_ID below with your actual app_id UUID
+#   4. Run `shorebird login:ci` and add the token to GitHub Secret `SHOREBIRD_TOKEN`
+#
+# Until `app_id` and `SHOREBIRD_TOKEN` are configured, CI cleanly uses Layer 1
+# (consistent Release Keystore + GitHub Releases In-App Self-Updater).
+
+app_id: YOUR_SHOREBIRD_APP_ID
+auto_update: true

@@ -114,6 +114,7 @@ final class MeetingAudioRecorder {
             "isRunning": isRunning,
             "isPaused": isPaused,
             "elapsedSeconds": Int(totalFrames / 16_000),
+            "totalBytes": Int(totalFrames * 2),
             "chunks": recordedChunks,
         ]
     }
@@ -230,6 +231,7 @@ final class MeetingAudioRecorder {
             "isRunning": isRunning,
             "isPaused": isPaused,
             "elapsedSeconds": Int(totalFrames / 16_000),
+            "totalBytes": Int(totalFrames * 2),
             "amplitude": amplitude,
             "chunks": recordedChunks,
         ]

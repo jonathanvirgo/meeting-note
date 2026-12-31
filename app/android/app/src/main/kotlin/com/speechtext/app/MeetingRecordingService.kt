@@ -1,5 +1,6 @@
 package com.speechtext.app
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -14,7 +16,9 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -26,10 +30,14 @@ import kotlin.math.sqrt
 /**
  * Foreground Service recording 16 kHz mono PCM16 WAV into 60-second chunks so long
  * in-person meetings keep recording reliably even when the screen is turned off.
+ *
+ * Automatically falls back to 48 kHz / 44.1 kHz hardware capture + linear resampling to 16 kHz
+ * if the device's audio HAL rejects 16 kHz directly.
  */
 class MeetingRecordingService : Service() {
 
     companion object {
+        private const val TAG = "MeetingRecordingService"
         const val ACTION_START = "com.speechtext.app.ACTION_START"
         const val ACTION_PAUSE = "com.speechtext.app.ACTION_PAUSE"
         const val ACTION_RESUME = "com.speechtext.app.ACTION_RESUME"
@@ -38,9 +46,12 @@ class MeetingRecordingService : Service() {
 
         private const val CHANNEL_ID = "meeting_recording_channel"
         private const val NOTIFICATION_ID = 4101
-        private const val SAMPLE_RATE = 16000
+        private const val TARGET_SAMPLE_RATE = 16000
         private const val CHUNK_SECONDS = 60
-        private const val BYTES_PER_SECOND = SAMPLE_RATE * 2 // 16-bit mono
+        private const val BYTES_PER_SECOND = TARGET_SAMPLE_RATE * 2 // 16-bit mono
+
+        @Volatile
+        private var activeInstance: MeetingRecordingService? = null
 
         @Volatile
         var isRunning: Boolean = false
@@ -58,8 +69,60 @@ class MeetingRecordingService : Service() {
         var elapsedSeconds: Long = 0
             private set
 
+        @Volatile
+        var totalBytesWritten: Long = 0
+            private set
+
+        @Volatile
+        var lastError: String? = null
+            private set
+
+        @Volatile
+        var lastOutputDir: String? = null
+            private set
+
         val recordedChunks = CopyOnWriteArrayList<String>()
         var onEvent: ((Map<String, Any>) -> Unit)? = null
+
+        /**
+         * Synchronously stops capture, waits for the worker thread to finalize & write
+         * the last WAV header, stops the foreground service, and returns all valid WAV chunks.
+         * Must be called from a background thread (not the main thread).
+         */
+        fun stopAndAwaitChunks(context: Context): List<String> {
+            val inst = activeInstance
+            if (inst != null) {
+                inst.stopCaptureSync()
+                inst.stopSelf()
+            } else {
+                context.stopService(Intent(context, MeetingRecordingService::class.java))
+            }
+
+            // Collect recordedChunks + fallback directory scan so no finalized WAV is ever missed
+            val result = LinkedHashSet<String>(recordedChunks)
+            val dirPath = lastOutputDir
+            if (!dirPath.isNullOrEmpty()) {
+                val dir = File(dirPath)
+                dir.listFiles { f -> f.isFile && f.name.endsWith(".wav") && f.length() > 44 }
+                    ?.sortedBy { it.name }
+                    ?.forEach { result.add(it.absolutePath) }
+            }
+            return result.toList()
+        }
+
+        fun currentStatusPayload(type: String = "status"): Map<String, Any> {
+            val map = mutableMapOf<String, Any>(
+                "type" to type,
+                "isRunning" to isRunning,
+                "isPaused" to isPaused,
+                "elapsedSeconds" to elapsedSeconds,
+                "totalBytes" to totalBytesWritten,
+                "amplitude" to currentAmplitude,
+                "chunks" to recordedChunks.toList()
+            )
+            lastError?.let { map["message"] = it }
+            return map
+        }
     }
 
     private val shouldRecord = AtomicBoolean(false)
@@ -72,7 +135,11 @@ class MeetingRecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                val dirPath = intent.getStringExtra(EXTRA_OUTPUT_DIR) ?: return START_NOT_STICKY
+                val dirPath = intent.getStringExtra(EXTRA_OUTPUT_DIR)
+                if (dirPath.isNullOrEmpty()) {
+                    failAndStop("Thiếu thư mục lưu file ghi âm (outputDir).")
+                    return START_NOT_STICKY
+                }
                 startCapture(File(dirPath))
             }
             ACTION_PAUSE -> {
@@ -86,64 +153,125 @@ class MeetingRecordingService : Service() {
                 emitState("recording")
             }
             ACTION_STOP -> {
-                stopCapture()
-                stopSelf()
+                Thread {
+                    stopCaptureSync()
+                    stopSelf()
+                }.start()
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun startCapture(dir: File) {
         if (shouldRecord.getAndSet(true)) return
-        dir.mkdirs()
-        outputDir = dir
+
+        activeInstance = this
+        lastError = null
+        lastOutputDir = dir.absolutePath
         recordedChunks.clear()
         elapsedSeconds = 0
+        totalBytesWritten = 0
+        currentAmplitude = 0.0
         isPaused = false
+
+        // Verify microphone permission before calling startForeground(MICROPHONE) on Android 14+
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            shouldRecord.set(false)
+            failAndStop("Ứng dụng chưa được cấp quyền Micro (RECORD_AUDIO).")
+            return
+        }
+
+        try {
+            dir.mkdirs()
+            outputDir = dir
+
+            createNotificationChannel()
+            val notification = buildNotification("Đang ghi âm cuộc họp (có thể tắt màn hình)")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground failed", e)
+            shouldRecord.set(false)
+            failAndStop("Không thể bật dịch vụ ghi âm nền: ${e.javaClass.simpleName}: ${e.message}")
+            return
+        }
+
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "SpeechText::MeetingRecordingWakeLock"
+            ).apply {
+                acquire(6 * 60 * 60 * 1000L) // Max 6 hours safety timeout
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "WakeLock acquire failed (continuing without WakeLock)", e)
+        }
+
         isRunning = true
-
-        createNotificationChannel()
-        val notification = buildNotification("Đang ghi âm cuộc họp (có thể tắt màn hình)")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "SpeechText::MeetingRecordingWakeLock"
-        ).apply {
-            // Max 6 hours safety timeout
-            acquire(6 * 60 * 60 * 1000L)
-        }
-
         emitState("recording")
         workerThread = Thread(::recordLoop, "MeetingAudioRecorder").apply { start() }
     }
 
-    private fun recordLoop() {
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(SAMPLE_RATE / 2) // at least 0.25s
-
-        // Use MIC (not VOICE_COMMUNICATION) so distant voices around a meeting table aren't suppressed
-        val recorder = AudioRecord(
+    private fun createAudioRecord(): Pair<AudioRecord, Int>? {
+        val candidateRates = intArrayOf(16000, 48000, 44100)
+        val candidateSources = intArrayOf(
             MediaRecorder.AudioSource.MIC,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2
+            MediaRecorder.AudioSource.DEFAULT,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
         )
 
-        val pcmBuf = ByteArray(4096) // ~128 ms per read
+        for (rate in candidateRates) {
+            val minBuf = AudioRecord.getMinBufferSize(
+                rate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) continue
+
+            val bufSize = maxOf(minBuf * 2, rate) // >= 0.5s buffer
+            for (source in candidateSources) {
+                try {
+                    val rec = AudioRecord(
+                        source,
+                        rate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize
+                    )
+                    if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                        Log.i(TAG, "AudioRecord initialized: source=$source rate=$rate buf=$bufSize")
+                        return rec to rate
+                    }
+                    rec.release()
+                } catch (e: Exception) {
+                    Log.w(TAG, "AudioRecord init failed for source=$source rate=$rate: ${e.message}")
+                }
+            }
+        }
+        return null
+    }
+
+    private fun recordLoop() {
+        val pair = createAudioRecord()
+        if (pair == null) {
+            failAndStop("Không khởi tạo được AudioRecord trên thiết bị này (thử 16kHz/48kHz/44.1kHz đều thất bại).")
+            return
+        }
+
+        val (recorder, captureRate) = pair
+        val shortBuf = ShortArray(2048)
         var chunkIndex = 0
         var chunkBytes = 0L
         var totalBytes = 0L
@@ -164,6 +292,7 @@ class MeetingRecordingService : Service() {
             val f = currentFile ?: return
             try {
                 writeWavHeader(r, chunkBytes)
+                r.fd.sync()
                 r.close()
                 if (chunkBytes > 0) {
                     recordedChunks.add(f.absolutePath)
@@ -171,7 +300,8 @@ class MeetingRecordingService : Service() {
                 } else {
                     f.delete()
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed closing chunk ${f.name}", e)
             }
             raf = null
             currentFile = null
@@ -179,22 +309,47 @@ class MeetingRecordingService : Service() {
 
         try {
             recorder.startRecording()
+            if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                throw IllegalStateException(
+                    "Micro không bắt đầu ghi được (recordingState=${recorder.recordingState}). Có thể ứng dụng khác đang chiếm micro."
+                )
+            }
+
             openNewChunk()
             var lastEmitMs = System.currentTimeMillis()
+            var consecutiveErrors = 0
 
             while (shouldRecord.get()) {
-                val read = recorder.read(pcmBuf, 0, pcmBuf.size)
-                if (read <= 0) continue
+                val readSamples = recorder.read(shortBuf, 0, shortBuf.size)
+                if (readSamples < 0) {
+                    consecutiveErrors++
+                    if (consecutiveErrors >= 5) {
+                        throw IllegalStateException("AudioRecord.read lỗi liên tục (mã lỗi: $readSamples).")
+                    }
+                    Thread.sleep(50)
+                    continue
+                }
+                if (readSamples == 0) continue
+                consecutiveErrors = 0
+
                 if (isPaused) {
                     currentAmplitude = 0.0
                     continue
                 }
 
-                raf?.write(pcmBuf, 0, read)
-                chunkBytes += read
-                totalBytes += read
+                val outSamples = if (captureRate == TARGET_SAMPLE_RATE) {
+                    shortBuf.copyOf(readSamples)
+                } else {
+                    downsampleTo16k(shortBuf, readSamples, captureRate)
+                }
+
+                val pcmBytes = shortsToLittleEndianBytes(outSamples)
+                raf?.write(pcmBytes)
+                chunkBytes += pcmBytes.size
+                totalBytes += pcmBytes.size
+                totalBytesWritten = totalBytes
                 elapsedSeconds = totalBytes / BYTES_PER_SECOND
-                currentAmplitude = computeRms(pcmBuf, read)
+                currentAmplitude = computeRms(outSamples)
 
                 val now = System.currentTimeMillis()
                 if (now - lastEmitMs >= 300) {
@@ -202,57 +357,107 @@ class MeetingRecordingService : Service() {
                     emitState("tick")
                 }
 
-                if (chunkBytes >= CHUNK_SECONDS * BYTES_PER_SECOND) {
+                if (chunkBytes >= CHUNK_SECONDS.toLong() * BYTES_PER_SECOND) {
                     closeCurrentChunk()
                     openNewChunk()
                 }
             }
         } catch (e: Exception) {
-            emitState("error", extra = mapOf("message" to (e.message ?: "AudioRecord error")))
+            Log.e(TAG, "recordLoop error", e)
+            lastError = e.message ?: e.javaClass.simpleName
+            emitState("error", extra = mapOf("message" to lastError!!))
         } finally {
             try {
-                recorder.stop()
+                if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    recorder.stop()
+                }
             } catch (_: Exception) {
             }
             recorder.release()
             closeCurrentChunk()
             isRunning = false
+            shouldRecord.set(false)
             emitState("stopped")
         }
     }
 
-    private fun stopCapture() {
+    private fun downsampleTo16k(input: ShortArray, count: Int, srcRate: Int): ShortArray {
+        val ratio = srcRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
+        val outLen = (count / ratio).toInt().coerceAtLeast(1)
+        val out = ShortArray(outLen)
+        for (i in 0 until outLen) {
+            val pos = i * ratio
+            val idx0 = pos.toInt().coerceIn(0, count - 1)
+            val idx1 = (idx0 + 1).coerceIn(0, count - 1)
+            val frac = pos - idx0
+            val v = input[idx0] * (1.0 - frac) + input[idx1] * frac
+            out[i] = v.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+        return out
+    }
+
+    private fun shortsToLittleEndianBytes(samples: ShortArray): ByteArray {
+        val bytes = ByteArray(samples.size * 2)
+        for (i in samples.indices) {
+            val s = samples[i].toInt()
+            bytes[i * 2] = (s and 0xFF).toByte()
+            bytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+        return bytes
+    }
+
+    private fun computeRms(samples: ShortArray): Double {
+        if (samples.isEmpty()) return 0.0
+        var sum = 0.0
+        for (s in samples) {
+            val v = s / 32768.0
+            sum += v * v
+        }
+        return sqrt(sum / samples.size).coerceIn(0.0, 1.0)
+    }
+
+    private fun failAndStop(message: String) {
+        lastError = message
+        isRunning = false
+        emitState("error", extra = mapOf("message" to message))
+        stopForegroundCompat()
+        stopSelf()
+    }
+
+    private fun stopCaptureSync() {
         shouldRecord.set(false)
-        workerThread?.join(2000)
+        val t = workerThread
+        if (t != null && t !== Thread.currentThread()) {
+            try {
+                t.join(3500)
+            } catch (_: InterruptedException) {
+            }
+        }
         workerThread = null
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
+        isRunning = false
+        stopForegroundCompat()
+    }
+
+    private fun stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Exception) {
         }
     }
 
     override fun onDestroy() {
-        stopCapture()
-        super.onDestroy()
-    }
-
-    private fun computeRms(buf: ByteArray, len: Int): Double {
-        var sum = 0.0
-        var count = 0
-        var i = 0
-        while (i + 1 < len) {
-            val lo = buf[i].toInt() and 0xFF
-            val hi = buf[i + 1].toInt()
-            val sample = ((hi shl 8) or lo) / 32768.0
-            sum += sample * sample
-            count++
-            i += 2
+        stopCaptureSync()
+        if (activeInstance === this) {
+            activeInstance = null
         }
-        return if (count == 0) 0.0 else sqrt(sum / count).coerceIn(0.0, 1.0)
+        super.onDestroy()
     }
 
     private fun writeWavHeader(raf: RandomAccessFile, dataLen: Long) {
@@ -264,8 +469,8 @@ class MeetingRecordingService : Service() {
         header.putInt(16) // PCM fmt chunk size
         header.putShort(1) // PCM
         header.putShort(1) // mono
-        header.putInt(SAMPLE_RATE)
-        header.putInt(SAMPLE_RATE * 2) // byte rate
+        header.putInt(TARGET_SAMPLE_RATE)
+        header.putInt(TARGET_SAMPLE_RATE * 2) // byte rate
         header.putShort(2) // block align
         header.putShort(16) // bits per sample
         header.put("data".toByteArray())
@@ -275,14 +480,7 @@ class MeetingRecordingService : Service() {
     }
 
     private fun emitState(type: String, extra: Map<String, Any> = emptyMap()) {
-        val payload = mutableMapOf<String, Any>(
-            "type" to type,
-            "isRunning" to isRunning,
-            "isPaused" to isPaused,
-            "elapsedSeconds" to elapsedSeconds,
-            "amplitude" to currentAmplitude,
-            "chunks" to recordedChunks.toList()
-        )
+        val payload = currentStatusPayload(type).toMutableMap()
         payload.putAll(extra)
         onEvent?.invoke(payload)
     }
@@ -302,13 +500,22 @@ class MeetingRecordingService : Service() {
     }
 
     private fun buildNotification(text: String): Notification {
-        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-        val openPending = PendingIntent.getActivity(
-            this,
-            0,
-            launchIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Meeting Note AI")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+
+        packageManager.getLaunchIntentForPackage(packageName)?.let { launchIntent ->
+            val openPending = PendingIntent.getActivity(
+                this,
+                0,
+                launchIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.setContentIntent(openPending)
+        }
+
         val stopIntent = Intent(this, MeetingRecordingService::class.java).apply {
             action = ACTION_STOP
         }
@@ -318,15 +525,8 @@ class MeetingRecordingService : Service() {
             stopIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Meeting Note AI")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setOngoing(true)
-            .setContentIntent(openPending)
-            .addAction(android.R.drawable.ic_media_pause, "Dừng ghi", stopPending)
-            .build()
+        builder.addAction(android.R.drawable.ic_media_pause, "Dừng ghi", stopPending)
+        return builder.build()
     }
 
     private fun updateNotification(text: String) {

@@ -27,6 +27,12 @@ packages/tinyasr_flutter/android/src/main/jniLibs/
 packages/tinyasr_flutter/ios/Frameworks/
 packages/tinyasr_flutter/linux/lib/
 
+# Signing keystores & secrets (NEVER commit!)
+*.jks
+*.keystore
+key.properties
+.keystore/
+
 # IDE & OS
 .DS_Store
 .idea/

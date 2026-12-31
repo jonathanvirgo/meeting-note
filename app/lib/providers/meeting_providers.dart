@@ -7,6 +7,7 @@ import 'package:tinyasr_flutter/tinyasr_flutter.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/meeting.dart';
+import '../services/app_update_service.dart';
 import '../services/background_recorder_service.dart';
 import '../services/database_service.dart';
 import '../services/diarization_service.dart';
@@ -18,6 +19,7 @@ final recorderServiceProvider = Provider((ref) => BackgroundRecorderService());
 final modelManagerProvider = Provider((ref) => ModelManagerService());
 final diarizationServiceProvider = Provider((ref) => DiarizationService());
 final llmServiceProvider = Provider((ref) => LlmSummarizerService());
+final appUpdateServiceProvider = Provider((ref) => AppUpdateService());
 
 final llmSettingsProvider =
     AsyncNotifierProvider<LlmSettingsNotifier, LlmSettings>(

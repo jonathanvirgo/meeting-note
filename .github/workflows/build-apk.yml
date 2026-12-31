@@ -1,16 +1,140 @@
-name: Build Android APK
+name: Build & Release Android APK / OTA
 
 on:
   push:
     branches: [main, master]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      force_full_apk:
+        description: "Force full APK release even if only Dart files changed"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  # Decide whether this push can ship as a fast Shorebird Dart-only OTA patch (Layer 2)
+  # or needs a full signed Android APK + GitHub Release (Layer 1).
+  detect-mode:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.decide.outputs.mode }}
+      shorebird_enabled: ${{ steps.decide.outputs.shorebird_enabled }}
+    steps:
+      - name: Checkout repository (with history for diff)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Determine release mode
+        id: decide
+        env:
+          HAS_SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN != '' }}
+          FORCE_FULL: ${{ inputs.force_full_apk == true }}
+        run: |
+          SHOREBIRD_APP_ID="$(grep -E '^app_id:' app/shorebird.yaml 2>/dev/null | awk '{print $2}' || true)"
+          if [[ "${HAS_SHOREBIRD_TOKEN}" == "true" && -n "${SHOREBIRD_APP_ID}" && "${SHOREBIRD_APP_ID}" != "YOUR_SHOREBIRD_APP_ID" ]]; then
+            echo "shorebird_enabled=true" >> "$GITHUB_OUTPUT"
+            SB_READY=true
+          else
+            echo "shorebird_enabled=false" >> "$GITHUB_OUTPUT"
+            SB_READY=false
+          fi
+
+          # Always do full APK on tags, manual force, or when Shorebird isn't configured yet
+          if [[ "${SB_READY}" != "true" || "${FORCE_FULL}" == "true" || "${GITHUB_REF}" == refs/tags/v* || "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "mode=full_apk" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Check if any non-Dart/native/dependency files changed vs previous commit
+          CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo 'FORCE_FULL')"
+          echo "Changed files:"
+          echo "${CHANGED}"
+
+          if echo "${CHANGED}" | grep -qE '^(native/|packages/|app/android/|app/ios/|app/pubspec\.yaml|app/shorebird\.yaml|scripts/|\.github/)|^FORCE_FULL$'; then
+            echo "mode=full_apk" >> "$GITHUB_OUTPUT"
+          elif echo "${CHANGED}" | grep -qE '^app/lib/'; then
+            echo "mode=ota_patch" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Layer 2: Fast zero-reinstall Dart/UI OTA patch via Shorebird (~1-2 min)
+  ota-patch:
+    needs: detect-mode
+    if: needs.detect-mode.outputs.mode == 'ota_patch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Set up Shorebird CLI
+        uses: shorebirdtech/setup-shorebird@v1
+
+      - name: Prepare Android runner & signing for Shorebird patch
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p /tmp/android_custom/xml
+          cp app/android/app/src/main/AndroidManifest.xml /tmp/android_custom/
+          cp app/android/app/src/main/kotlin/com/speechtext/app/MainActivity.kt /tmp/android_custom/
+          cp app/android/app/src/main/kotlin/com/speechtext/app/MeetingRecordingService.kt /tmp/android_custom/
+          cp app/android/app/src/main/res/xml/update_file_paths.xml /tmp/android_custom/xml/
+
+          cd app
+          if [[ ! -f android/gradlew ]]; then
+            flutter create --platforms=android --org com.speechtext --project-name speech_text_meeting .
+          fi
+          mkdir -p android/app/src/main/kotlin/com/speechtext/app android/app/src/main/res/xml
+          cp /tmp/android_custom/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          cp /tmp/android_custom/MainActivity.kt android/app/src/main/kotlin/com/speechtext/app/MainActivity.kt
+          cp /tmp/android_custom/MeetingRecordingService.kt android/app/src/main/kotlin/com/speechtext/app/MeetingRecordingService.kt
+          cp /tmp/android_custom/xml/update_file_paths.xml android/app/src/main/res/xml/update_file_paths.xml
+          rm -rf android/app/src/main/kotlin/com/speechtext/speech_text_meeting || true
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > android/upload-keystore.jks
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=../upload-keystore.jks\n' \
+              "${ANDROID_KEYSTORE_PASSWORD}" "${ANDROID_KEY_PASSWORD}" "${ANDROID_KEY_ALIAS}" > android/key.properties
+          fi
+          cd ..
+          python3 scripts/configure_android_gradle.py app
+
+      - name: Run Flutter tests
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter test
+
+      - name: Push Shorebird OTA Patch (Android)
+        working-directory: app
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: shorebird patch android --no-confirm
+
+  # Layer 1: Full Signed Android APK + GitHub Release (`update.json` + SHA-256)
   build-apk:
+    needs: detect-mode
+    if: needs.detect-mode.outputs.mode == 'full_apk'
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -29,6 +153,10 @@ jobs:
         with:
           channel: stable
           cache: true
+
+      - name: Set up Shorebird CLI (when Layer 2 is enabled)
+        if: needs.detect-mode.outputs.shorebird_enabled == 'true'
+        uses: shorebirdtech/setup-shorebird@v1
 
       - name: Set up Rust toolchain with Android ARM64 target
         uses: dtolnay/rust-toolchain@stable
@@ -50,7 +178,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-ndk
-          key: cargo-ndk-v3-${{ runner.os }}
+          key: cargo-ndk-v4-${{ runner.os }}
 
       - name: Install cargo-ndk
         if: steps.cache-cargo-ndk.outputs.cache-hit != 'true'
@@ -84,59 +212,150 @@ jobs:
             build --release --lib
           find ../../packages/tinyasr_flutter/android/src/main/jniLibs -name "*.so" -exec ls -lh {} +
 
-      - name: Generate Android Gradle runner (preserving custom ForegroundService & Manifest)
+      - name: Generate Android Gradle runner & configure Release Signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p /tmp/android_custom
+          mkdir -p /tmp/android_custom/xml
           cp app/android/app/src/main/AndroidManifest.xml /tmp/android_custom/
           cp app/android/app/src/main/kotlin/com/speechtext/app/MainActivity.kt /tmp/android_custom/
           cp app/android/app/src/main/kotlin/com/speechtext/app/MeetingRecordingService.kt /tmp/android_custom/
+          cp app/android/app/src/main/res/xml/update_file_paths.xml /tmp/android_custom/xml/
 
           cd app
           if [[ ! -f android/gradlew ]]; then
             flutter create --platforms=android --org com.speechtext --project-name speech_text_meeting .
           fi
 
-          # Restore our custom screen-off ForegroundService, MethodChannel, and Manifest
-          mkdir -p android/app/src/main/kotlin/com/speechtext/app
+          # Restore our custom ForegroundService, FileProvider, Updater bridge, and Manifest
+          mkdir -p android/app/src/main/kotlin/com/speechtext/app android/app/src/main/res/xml
           cp /tmp/android_custom/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           cp /tmp/android_custom/MainActivity.kt android/app/src/main/kotlin/com/speechtext/app/MainActivity.kt
           cp /tmp/android_custom/MeetingRecordingService.kt android/app/src/main/kotlin/com/speechtext/app/MeetingRecordingService.kt
-
-          # Remove default template MainActivity if flutter create placed one under speech_text_meeting
+          cp /tmp/android_custom/xml/update_file_paths.xml android/app/src/main/res/xml/update_file_paths.xml
           rm -rf android/app/src/main/kotlin/com/speechtext/speech_text_meeting || true
 
-          # Ensure minSdk >= 24 and namespace/applicationId match com.speechtext.app
-          for GRADLE in android/app/build.gradle android/app/build.gradle.kts; do
-            if [[ -f "$GRADLE" ]]; then
-              sed -i -E 's/minSdk\s*=\s*flutter\.minSdkVersion/minSdk = 24/g' "$GRADLE"
-              sed -i -E 's/minSdkVersion\s+flutter\.minSdkVersion/minSdkVersion 24/g' "$GRADLE"
-              sed -i -E 's/minSdk\s+flutter\.minSdkVersion/minSdk 24/g' "$GRADLE"
-              sed -i -E 's/com\.speechtext\.speech_text_meeting/com.speechtext.app/g' "$GRADLE"
-            fi
-          done
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            echo "Configuring persistent Release Keystore signing..."
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > android/upload-keystore.jks
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=../upload-keystore.jks\n' \
+              "${ANDROID_KEYSTORE_PASSWORD}" "${ANDROID_KEY_PASSWORD}" "${ANDROID_KEY_ALIAS}" > android/key.properties
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret chưa được thiết lập — APK sẽ ký bằng debug key tạm (cần gỡ app cũ khi cài lại). Chạy scripts/generate_keystore.sh để cấu hình ký cố định!"
+          fi
 
-      - name: Install Flutter packages & analyze
+          cd ..
+          python3 scripts/configure_android_gradle.py app
+
+      - name: Compute versionName and auto-incrementing buildNumber
+        id: ver
+        run: |
+          BASE_VER="$(grep -E '^version:' app/pubspec.yaml | awk '{print $2}' | cut -d+ -f1)"
+          BUILD_NUM="${{ github.run_number }}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            VER_NAME="${TAG_NAME#v}"
+          else
+            VER_NAME="${BASE_VER}"
+            TAG_NAME="v${VER_NAME}-b${BUILD_NUM}"
+          fi
+          echo "version_name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Building release: ${VER_NAME} (build ${BUILD_NUM}, tag ${TAG_NAME})"
+
+      - name: Install Flutter packages, analyze & test
         working-directory: app
         run: |
           flutter pub get
           flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
 
-      - name: Build Release APK (arm64-v8a)
+      - name: Build Release APK (standard Flutter)
+        if: needs.detect-mode.outputs.shorebird_enabled != 'true'
         working-directory: app
         run: |
-          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          flutter build apk --release \
+            --target-platform android-arm64 \
+            --split-per-abi \
+            --build-name="${{ steps.ver.outputs.version_name }}" \
+            --build-number="${{ steps.ver.outputs.build_number }}"
           ls -lh build/app/outputs/flutter-apk/*.apk
 
-      - name: Upload APK artifact
+      - name: Build Release APK via Shorebird (Layer 2 OTA-ready)
+        if: needs.detect-mode.outputs.shorebird_enabled == 'true'
+        working-directory: app
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: |
+          shorebird release android \
+            --artifact apk \
+            --no-confirm \
+            -- --target-platform android-arm64 \
+               --split-per-abi \
+               --build-name="${{ steps.ver.outputs.version_name }}" \
+               --build-number="${{ steps.ver.outputs.build_number }}"
+          ls -lh build/app/outputs/flutter-apk/*.apk
+
+      - name: Verify APK signature & generate update.json with SHA-256
+        id: pkg
+        run: |
+          APK_PATH="$(ls app/build/app/outputs/flutter-apk/*arm64-v8a-release.apk app/build/app/outputs/flutter-apk/app-release.apk 2>/dev/null | head -n 1)"
+          if [[ -z "${APK_PATH}" ]]; then
+            echo "Error: Release APK not found!" >&2
+            exit 1
+          fi
+          APK_NAME="app-arm64-v8a-release.apk"
+          mkdir -p release_assets
+          cp "${APK_PATH}" "release_assets/${APK_NAME}"
+
+          # Verify APK signing certificate using Android SDK build-tools apksigner
+          APKSIGNER="$(ls "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/"*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "${APKSIGNER}" ]]; then
+            "${APKSIGNER}" verify --print-certs "release_assets/${APK_NAME}"
+          fi
+
+          export SHA256="$(sha256sum "release_assets/${APK_NAME}" | awk '{print $1}')"
+          export TAG="${{ steps.ver.outputs.tag_name }}"
+          export VER="${{ steps.ver.outputs.version_name }}"
+          export BNUM="${{ steps.ver.outputs.build_number }}"
+          export REPO="${{ github.repository }}"
+          export APK_NAME
+          export COMMIT_MSG="$(git log -1 --pretty=%B)"
+
+          python3 - <<'PYEOF'
+          import json, os
+          data = {
+              "versionName": os.environ["VER"],
+              "buildNumber": int(os.environ["BNUM"]),
+              "tagName": os.environ["TAG"],
+              "apkFileName": os.environ["APK_NAME"],
+              "downloadUrl": f"https://github.com/{os.environ['REPO']}/releases/download/{os.environ['TAG']}/{os.environ['APK_NAME']}",
+              "sha256": os.environ["SHA256"],
+              "releaseNotes": os.environ["COMMIT_MSG"].strip(),
+          }
+          with open("release_assets/update.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          print(json.dumps(data, ensure_ascii=False, indent=2))
+          PYEOF
+
+      - name: Upload APK & update.json artifacts
         uses: actions/upload-artifact@v7
         with:
           name: meeting-note-ai-apks
-          path: app/build/app/outputs/flutter-apk/*.apk
+          path: release_assets/*
           retention-days: 30
 
-      - name: Publish GitHub Release on version tag (v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release automatically (enables 1-tap In-App Update)
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/app/outputs/flutter-apk/*.apk
+          tag_name: ${{ steps.ver.outputs.tag_name }}
+          name: Meeting Note AI v${{ steps.ver.outputs.version_name }} (build ${{ steps.ver.outputs.build_number }})
+          make_latest: true
+          files: |
+            release_assets/app-arm64-v8a-release.apk
+            release_assets/update.json
           generate_release_notes: true
